@@ -1,0 +1,174 @@
+"""The request pipeline: checks in the order of §4, retries (§12), and durable state (§2).
+
+One lock serialises every request, so each sees and leaves a consistent state, and a change is in
+the journal on disk before anyone can observe it.
+"""
+
+import json
+import threading
+from dataclasses import dataclass
+from urllib.parse import parse_qs, unquote
+
+from . import handlers, transfer
+from .errors import ApiError, conflict, invalid, not_found
+from .journal import Journal
+from .state import State, StoredResponse, parse_reset
+
+
+@dataclass
+class Request:
+    method: str
+    path: str
+    query: str
+    headers: dict[str, str]  # lower-case names
+    body: bytes
+
+
+@dataclass
+class Response:
+    status: int
+    body: bytes = b""
+
+
+def encode(payload: dict) -> str:
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def error_response(error: ApiError) -> Response:
+    return Response(error.status, encode(error.body()).encode("utf-8"))
+
+
+def parse_json(body: bytes) -> object:
+    def refuse_constant(name: str) -> None:
+        raise ValueError(name)
+    try:
+        return json.loads(body.decode("utf-8"), parse_constant=refuse_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise invalid("the body is not valid JSON") from exc
+
+
+def replay(lines: list[str]) -> State | None:
+    """The state a journal describes: a reset line followed by applied requests."""
+    if not lines:
+        return None
+    state = State(parse_reset(json.loads(lines[0])["reset"]))
+    for line in lines[1:]:
+        record = json.loads(line)
+        if record["e"] is not None:
+            state.apply(record["e"])
+        caller, key, path, body, status, response = record["i"]
+        state.remember(caller, key, StoredResponse(path, body, status, response))
+    return state
+
+
+class Service:
+    def __init__(self, journal_path: str):
+        self._lock = threading.Lock()
+        self._journal = Journal(journal_path)
+        self._lines = self._journal.load()
+        self._state = replay(self._lines)
+
+    def handle(self, request: Request) -> Response:
+        try:
+            with self._lock:
+                return self._route(request)
+        except ApiError as error:
+            return error_response(error)
+
+    # ---- routing --------------------------------------------------------------------------
+
+    def _route(self, request: Request) -> Response:
+        path = request.path
+        if (request.method, path) == ("GET", "/health"):
+            return Response(200, b'{"status":"ok"}')
+        if (request.method, path) == ("POST", "/_test/reset"):
+            return self._reset(request)
+        if (request.method, path) == ("GET", "/_test/export"):
+            return Response(200, transfer.export_document(self._lines))
+        if (request.method, path) == ("POST", "/_test/import"):
+            return self._import(request)
+        found = handlers.match(request.method, path)
+        if found is None:
+            raise not_found("no such endpoint")
+        route, params = found
+        params = {name: unquote(value) for name, value in params.items()}
+        caller = self._caller(request)
+        if handlers.role_of(caller) not in route.roles:
+            raise ApiError(403, "forbidden", "this caller may not make this call")
+        if route.check_path is not None:
+            route.check_path(self._state, caller, params)
+        if route.read is not None:
+            query = {name: values[0] for name, values in
+                     parse_qs(request.query, keep_blank_values=True).items()}
+            return Response(200, encode(route.read(self._state, caller, params, query))
+                            .encode("utf-8"))
+        return self._change(route, request, caller, params)
+
+    def _caller(self, request: Request) -> str:
+        header = request.headers.get("authorization", "")
+        token = header[len("Bearer "):] if header.startswith("Bearer ") else None
+        caller = None if self._state is None or token is None \
+            else self._state.token_callers.get(token)
+        if caller is None:
+            raise ApiError(401, "unauthenticated", "a known bearer token is required")
+        return caller
+
+    # ---- state changes --------------------------------------------------------------------
+
+    def _change(self, route: handlers.Route, request: Request, caller: str,
+                params: dict) -> Response:
+        raw = parse_json(request.body)
+        body = route.parse(raw)
+        key = request.headers.get("idempotency-key")
+        if key is None or not 1 <= len(key) <= 200:
+            raise invalid("an Idempotency-Key header of 1 to 200 characters is required")
+        canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"))
+        state = self._state
+        stored = state.responses.get((caller, key))
+        if stored is not None:
+            if (stored.path, stored.body) != (request.path, canonical):
+                raise conflict("idempotency_key_reuse",
+                               "this key was used with another request")
+            return Response(stored.status, stored.response.encode("utf-8"))
+        event = None
+        try:
+            if body["day"] < state.highest_day:
+                raise conflict("stale_time", f"day {body['day']} is before day "
+                                             f"{state.highest_day}")
+            event = route.decide(state, caller, params, body)
+            state.apply(event)
+            status, payload = route.respond(state, event)
+            response = encode(payload)
+        except ApiError as error:
+            status, response = error.status, encode(error.body())
+        stored = StoredResponse(request.path, canonical, status, response)
+        state.remember(caller, key, stored)
+        self._record({"e": event, "i": [caller, key, request.path, canonical, status, response]})
+        return Response(status, response.encode("utf-8"))
+
+    def _record(self, record: dict) -> None:
+        line = encode(record)
+        self._journal.append(line)
+        self._lines.append(line)
+
+    def _start_over(self, lines: list[str], state: State | None) -> None:
+        self._journal.rewrite(lines)
+        self._lines = lines
+        self._state = state
+
+    # ---- test endpoints -------------------------------------------------------------------
+
+    def _reset(self, request: Request) -> Response:
+        raw = parse_json(request.body)
+        state = State(parse_reset(raw))
+        self._start_over([encode({"reset": raw})], state)
+        return Response(204)
+
+    def _import(self, request: Request) -> Response:
+        lines = transfer.import_lines(parse_json(request.body))
+        try:
+            state = replay(lines)
+        except (ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise invalid("the export document cannot be restored") from exc
+        self._start_over(list(lines), state)
+        return Response(204)

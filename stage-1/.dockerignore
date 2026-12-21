@@ -1,0 +1,4 @@
+tests
+bench
+docs
+**/__pycache__
