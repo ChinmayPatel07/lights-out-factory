@@ -179,3 +179,46 @@ def test_importing_a_whole_stage_1_quarter_at_volume(image):
     finally:
         old.remove()
         new.remove()
+
+
+@pytest.mark.parametrize("ecosystems", [["plain"], ["heron"], ECOSYSTEMS], ids="-".join)
+def test_plans_when_hardly_two_exposures_are_alike(image, ecosystems):
+    """Varied ranges, versions and fix-by days, a cold start and changes between plans: what
+    a planner can reuse from an earlier plan is at its smallest."""
+    packages = [f"{ecosystems[i % len(ecosystems)]}/pkg-{i:03}" for i in range(100)]
+    box = Container(image)
+    try:
+        api, rng = box.api, random.Random(7)
+        api.reset(teams=TEAMS, deployments=FLEET)
+        together(lambda r: api.release(*r),
+                 [(p, version(p, i)) for p in packages for i in range(30)])
+        scans = [(d, {p: version(p, rng.randrange(15)) for p in rng.sample(packages, 30)})
+                 for d, *_ in FLEET]
+        assert_fast(together(lambda s: api.scan(*s), scans), "scans", status=200)
+        for day in range(6):
+            batch = []
+            for i in range(day * 100, day * 100 + 100):
+                p = packages[i % 100]
+                low = version(p, rng.randrange(1, 6)) if i % 2 else None
+                batch.append((f"ADV-{i:03}", p, [(low, version(p, 15 + rng.randrange(15)))],
+                              rng.randrange(101), rng.randrange(1001), day))
+            together(lambda a: api.advisory(*a), batch)
+        print("open exposures", api.summary()["open_exposures"])
+        box.restart_hard()
+        assert_fast([api.plan(6, 1000)], "first plan after a restart", status=201)
+        box.restart_hard()
+        assert_fast(together(lambda i: api.plan(7 + i, 1000), range(50)),
+                    "cold, fifty days at once")
+
+        def one(i):
+            day = 60 + i // 4
+            if i % 2:
+                return api.exploited(f"ADV-{i:03}", day)
+            return api.plan(day, 1000)
+
+        assert_fast(together(one, range(200)), "plans between exploit flags")
+        for k in range(12):         # one at a time, each after a change of another package
+            assert api.exploited(f"ADV-{300 + k:03}", 130 + k).status == 200
+            assert_fast([api.plan(130 + k, 1000)], "plan after a flag", status=201)
+    finally:
+        box.remove()
