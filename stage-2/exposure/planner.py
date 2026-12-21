@@ -24,9 +24,11 @@ Speed: all requests share one lock, so a plan must not redo the whole fleet's wo
 what was worked out before, beside what it was worked out from, and uses it again only while that
 still holds: scores while the deployment, its exposures and the package are unchanged and the day
 has not changed their weights; upgrade records while the deployment moves to the same version; and
-the whole plan while every input to it is unchanged, as on a new day on which nothing happened.
+the whole plan while every input to it is unchanged, as on a new day on which nothing happened,
+or when the day is like the same weekday a week before (who may be upgraded goes by weekday).
 """
 
+import gc
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from heapq import heapify, heappop, heapreplace, merge
@@ -269,11 +271,12 @@ class Memo:
         self.fleet: dict[str, Fleet] = {}
         self.stamp = 0      # grows whenever a package is read afresh or drops out
         self.upgrades: dict[tuple[str, Package], Upgrade] = {}     # the latest of each pair
-        self.groups: dict[tuple[Package, VersionKey], tuple[list[str], list[Upgrade]]] = {}
+        self.groups: dict[tuple[Package, VersionKey], dict[str, Upgrade]] = {}   # by deployment
         self.seen: dict[str, Deployment] = {}                      # as indexed in `runs`
         self.runs: dict[Package, dict[str, VersionKey]] = {}       # package -> who runs what
-        self.inputs: list | None = None                            # of the latest plan, and
-        self.planned: list[Upgrade] = []                           # the plan itself
+        # (inputs, plan) of the latest plan, and of the latest made for each weekday.
+        self.latest: tuple[list, list[Upgrade]] | None = None
+        self.plans: dict[int, tuple[list, list[Upgrade]]] = {}
 
 
 class Offer:
@@ -293,14 +296,6 @@ class Offer:
         self.owner: list[int] = []              # per row, the mark it takes; -1 none
         self.bought: list[int] = []             # marks, each taken by some row
         self.changes = 0
-
-    def add(self, deployment_id: str, vector: list[int]) -> None:
-        members = self.rows.get(id(vector))
-        if members is None:
-            members = self.rows[id(vector)] = []
-            self.vectors.append(vector)
-            self.members.append(members)
-        members.append(deployment_id)
 
     def open(self) -> None:
         self.columns = list(zip(*self.vectors))
@@ -363,11 +358,17 @@ class Draft:
     def add_group(self, package: Package, mark: int, deployments: list[str]) -> None:
         """All the deployments that take one release of a shared package."""
         version = self.catalogs[package].version(mark)
-        found = self.memo.groups.get((package, version))
-        if found is None or found[0] != deployments:
-            found = self.memo.groups[package, version] = (
-                deployments, [self.record(d, package, version) for d in deployments])
-        self.upgrades += found[1]
+        made = self.memo.groups.get((package, version))
+        if made is None:
+            made = self.memo.groups[package, version] = {}
+        try:
+            found = list(map(made.__getitem__, deployments))
+        except KeyError:        # some have not been planned to take this release before
+            for deployment_id in deployments:
+                if deployment_id not in made:
+                    made[deployment_id] = Upgrade(deployment_id, package, version)
+            found = list(map(made.__getitem__, deployments))
+        self.upgrades += found
         self.taken.setdefault(package, set()).update(deployments)
 
 
@@ -375,7 +376,19 @@ def plan(inp: PlanInput, memo: Memo | None = None) -> list[Upgrade]:
     """The upgrades for `inp.day`: they take at most `inp.slots` slots, one per deployment and
     package, and fewer slots only when no further allowed upgrade would close an open exposure
     (spec §1, rules 3 and 4)."""
-    memo = memo or Memo()
+    # The plan makes thousands of short-lived containers and no reference cycle, so the collector
+    # has nothing to find in them; running meanwhile, it promotes them and then scans the whole
+    # state for garbage.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return _plan(inp, memo or Memo())
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _plan(inp: PlanInput, memo: Memo) -> list[Upgrade]:
     day, weekday = inp.day, inp.day % 7
     if not inp.slots:
         return []
@@ -400,10 +413,13 @@ def plan(inp: PlanInput, memo: Memo | None = None) -> list[Upgrade]:
         fleets[deployment_id] = fleet
         inputs.append(fleet.ranking)
         inputs.append(fleet.factor[weekday])
-    if inputs != memo.inputs:
-        memo.planned = _draft(inp, memo, catalogs, fleets).upgrades
-        memo.inputs = inputs
-    return list(memo.planned)
+    for made in (memo.latest, memo.plans.get(weekday)):
+        if made is not None and made[0] == inputs:
+            break
+    else:
+        made = inputs, _draft(inp, memo, catalogs, fleets).upgrades
+    memo.latest = memo.plans[weekday] = made
+    return list(made[1])
 
 
 def _draft(inp: PlanInput, memo: Memo, catalogs: dict[Package, Catalog],
@@ -417,7 +433,12 @@ def _draft(inp: PlanInput, memo: Memo, catalogs: dict[Package, Catalog],
             offer = offers.get(package)
             if offer is None:
                 offer = offers[package] = Offer()
-            offer.add(deployment_id, vector)
+            members = offer.rows.get(id(vector))
+            if members is None:
+                members = offer.rows[id(vector)] = []
+                offer.vectors.append(vector)
+                offer.members.append(members)
+            members.append(deployment_id)
         if fleet.plain:
             queues.append(_queue(fleet.plain, deployment_id, fleet.factor[weekday]))
     picks, used = _choose(inp.slots, offers, merge(*queues))
