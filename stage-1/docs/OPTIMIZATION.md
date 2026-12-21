@@ -12,6 +12,7 @@ Lower is better. The number to beat is the starting policy of spec §14 (`bench/
     nice $PY bench/run.py --size largest --seeds 1 2 3 4
     $PY bench/timing.py
 
+`bench/run.py` keeps one memo per quarter, as the service keeps one per state.
 `bench/sim.py` plays world_1's quarters (imported from the checkout) with the planner in place of
 the service; world_1 raises on any break of rules 3 or 4, and none did.
 
@@ -25,13 +26,35 @@ the service; world_1 raises on any break of rules 3 or 4, and none did.
 | default | 101-108 (not used for tuning) | 531,800,328 | 249,258,090 | 52.59% | 46.19% |
 | largest (300 deployments, 180 days) | 1-4 | 909,589,164 | 374,552,215 | 59.06% | 54.00% |
 
-Time per plan, one core (`bench/timing.py`; median / max of 15 calls):
+## Speed
 
-| Input | Open exposures | Starting policy | planner.py |
+All requests share one lock, so a plan must not redo the whole fleet's work. `plan(inp, memo)`
+keeps each (deployment, package) evaluation beside what it was worked out from (the deployment,
+its open exposures, the package's releases and advisories) and uses it again while all of that
+compares equal and the day has not changed its weights. A plan is the same with or without the
+memo, so a restart or an import (which start a new one) cannot change it.
+
+One plan, one core, ms as median / slowest (`bench/timing.py`):
+
+| Input | Open exposures | Starting policy | Cold | Warm: same day | Warm: new day | Warm: after a scan |
+|---|---|---|---|---|---|---|
+| busiest day of a largest quarter | 6,012 | 6.1 / 6.4 | 3.2 / 4.0 | 0.2 / 0.2 | 0.5 / 1.7 | 0.2 / 0.2 |
+| spec §2's full volume in every dimension | 9,274 | 18 / 20 | 17 / 34 | 1.0 / 1.1 | 1.4 / 4.7 | 1.1 / 1.1 |
+| worst case: everything exposed, no release clears a pair, all dated day 0 | 54,000 | 327 / 366 | 97 / 99 | 1.2 / 1.3 | 1.3 / 64 | 1.3 / 1.4 |
+
+The slow "new day" is one on which most pairs' weights change at once, which takes exposures that
+all opened on the same day. In the verifier's shape of that (54,000 open, plans for days 11 to 60),
+the fifty plans take 152 ms in total and the slowest 14 ms.
+
+A simpler overdue rule (a factor that steps once, k days before the fix-by day, instead of
+averaging the week) would recompute less, and was tried for that reason. It lost loss on all three
+groups of quarters, so the average stays:
+
+| Lookahead | Seeds 1-8 | Seeds 101-108 | Largest 1-4 |
 |---|---|---|---|
-| busiest day of a largest quarter | 6,012 | 5.9 / 6.3 ms | 1.8 / 2.1 ms |
-| spec §2's full volume in every dimension | 10,925 | 21.0 / 21.8 ms | 7.7 / 8.6 ms |
-| worst case: everything exposed, no release clears a pair | 54,000 | 329 / 331 ms | 68 / 70 ms |
+| average over 7 days (kept) | 56.73% | 52.59% | 59.06% |
+| step, k = 0 / 1 / 2 | 54.91 / 55.77 / 56.11% | 50.69 / 51.20 / 51.62% | 57.69 / 58.34 / 58.48% |
+| step, k = 3 / 4 / 5 / 7 | 56.23 / 55.96 / 55.82 / 55.09% | 51.84 / 51.86 / 51.84 / 51.21% | 58.70 / 58.53 / 58.37 / 57.70% |
 
 ## Why it wins
 

@@ -18,10 +18,16 @@ import baseline  # noqa: E402
 from exposure import planner  # noqa: E402
 
 
+def warm():
+    """The planner as the service runs it: one Memo for the whole quarter."""
+    memo = planner.Memo()
+    return lambda inp: planner.plan(inp, memo)
+
+
 def one(job):
     seed, size = job
     base = sim.play(baseline.plan, seed, size)
-    ours = sim.play(planner.plan, seed, size)
+    ours = sim.play(warm(), seed, size)
     return seed, base, ours
 
 

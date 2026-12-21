@@ -1,7 +1,7 @@
 """Which upgrades go on a day's patch plan (spec §10).
 
-Pure: no I/O, no mutation, and the result depends only on the content of the input, never on the
-order its mappings or sequences iterate in (all arithmetic is on integers).
+Pure: no I/O, no change to the input, and the result depends only on the content of the input,
+never on the order its mappings or sequences iterate in (all arithmetic is on integers).
 
 A slot buys one upgrade of one package on one deployment, and that upgrade closes every open
 exposure its target version is clear of. So the unit ranked is the (deployment, package) pair:
@@ -15,14 +15,19 @@ exposure its target version is clear of. So the unit ranked is the (deployment, 
   may do the work of two.
 
 docs/OPTIMIZATION.md records what each rule is worth.
+
+Speed: all requests share one lock, so a plan must not redo the whole fleet's work. A Memo keeps
+each pair's evaluation beside everything it was worked out from, and it is used again only while
+all of that compares equal to the input and the day has not changed its weights.
 """
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
-from heapq import nsmallest
+from collections.abc import Iterator, Mapping, Sequence
+from heapq import merge
+from itertools import islice
 from typing import NamedTuple
 
-from .model import Advisory, Deployment, PlanInput, Upgrade
+from .model import Advisory, Deployment, Exposure, PlanInput, Upgrade
 from .versions import Version
 
 EXPLOITED = 10      # spec §11
@@ -30,8 +35,10 @@ OVERDUE = 5         # spec §11
 AHEAD = 7           # days of overdue weight looked at beyond today
 WAIT_BONUS = 10     # each further day until the next window adds 1/WAIT_BONUS to a pair's rank
 CLEARS_ALL = 2      # rank factor of an upgrade that leaves the pair with no exposure
+NEVER = 1 << 62     # a day that does not come
 
 Span = tuple[int, int]      # half-open range of indices into a package's ascending releases
+Exposed = tuple[tuple[str, int], ...]       # a pair's open (advisory id, fix-by day), sorted
 
 
 class Known(NamedTuple):
@@ -41,83 +48,174 @@ class Known(NamedTuple):
     spans: list[Span]       # the releases the advisory covers
 
 
-def plan(inp: PlanInput) -> list[Upgrade]:
+class Package:
+    """A package's releases and advisories, as read on one day."""
+
+    def __init__(self, releases: Sequence[Version], advisories: list[Advisory], day: int):
+        self.releases = tuple(releases)
+        self.advisories = advisories
+        self.since, self.until = day, NEVER     # the days its urgencies hold
+        self.known: dict[str, Known] = {}
+        for advisory in advisories:
+            exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
+            if advisory.exploited_day is not None and not exploited:
+                self.until = min(self.until, advisory.exploited_day)
+            self.known[advisory.advisory_id] = Known(
+                advisory.advisory_id, advisory.severity * (EXPLOITED if exploited else 1),
+                _spans(advisory, self.releases))
+        self.newest_covered = any(
+            k.spans and k.spans[-1][1] == len(self.releases) for k in self.known.values())
+
+
+class Pair:
+    """One (deployment, package): what it is evaluated from and the latest result."""
+    __slots__ = ("exposed", "running", "criticality", "package", "since", "until", "score",
+                 "upgrade")
+
+    def __init__(self, exposed: Exposed, running: Version, criticality: int):
+        self.exposed, self.running, self.criticality = exposed, running, criticality
+        self.package: Package | None = None     # not evaluated yet
+        self.since = self.until = 0             # the days the result holds
+        self.score = 0
+        self.upgrade: Upgrade | None = None     # None: no release closes any of the exposures
+
+    def evaluate(self, deployment_id: str, name: str, package: Package, day: int) -> None:
+        """Find the best upgrade on `day` and how it ranks."""
+        values = {}
+        until = NEVER
+        for advisory_id, fix_by in self.exposed:
+            days_in_time = fix_by - day + 1     # of today and the AHEAD - 1 days after it
+            if days_in_time >= AHEAD:
+                lateness = AHEAD
+                if fix_by - AHEAD + 2 < until:
+                    until = fix_by - AHEAD + 2
+            elif days_in_time > 0:
+                lateness = OVERDUE * AHEAD - (OVERDUE - 1) * days_in_time
+                until = day + 1
+            else:
+                lateness = OVERDUE * AHEAD
+            values[advisory_id] = self.criticality * package.known[advisory_id].urgency * lateness
+        self.package, self.since, self.until = package, day, until
+        releases = package.releases
+        first = bisect_right(releases, self.running)
+        best = None
+        if first < len(releases):
+            if package.newest_covered:
+                best = _search(package.known.values(), values, self.criticality, first,
+                               len(releases))
+            else:       # the newest release closes everything and opens nothing
+                best = sum(values.values()), len(releases) - 1, True
+        if best is None:
+            self.score, self.upgrade = 0, None
+            return
+        gain, index, clears = best
+        self.score = gain * (CLEARS_ALL if clears else 1)
+        if self.upgrade is None or self.upgrade.version != releases[index]:
+            self.upgrade = Upgrade(deployment_id, name, releases[index])
+
+
+class Fleet:
+    """One deployment's pairs, best first."""
+
+    def __init__(self, deployment: Deployment, exposures: tuple[Exposure, ...],
+                 advisories: Mapping[str, Advisory], before: "Fleet | None"):
+        self.criticality = deployment.criticality
+        self.windows = deployment.windows
+        self.packages = dict(deployment.packages)
+        self.exposures = exposures
+        # The rank factor on each weekday the deployment has a window.
+        self.factor = {day: WAIT_BONUS - 1 + _wait(deployment, day) for day in deployment.windows}
+        grouped: dict[str, list[tuple[str, int]]] = {}
+        for exposure in exposures:
+            name = advisories[exposure.advisory_id].package
+            grouped.setdefault(name, []).append((exposure.advisory_id, exposure.fix_by))
+        self.pairs: dict[str, Pair] = {}
+        for name, found in grouped.items():
+            exposed = tuple(sorted(found))
+            running = deployment.packages[name]
+            pair = before.pairs.get(name) if before else None
+            if (pair is None or pair.exposed != exposed or pair.running != running
+                    or pair.criticality != deployment.criticality):
+                pair = Pair(exposed, running, deployment.criticality)
+            self.pairs[name] = pair
+        self.since = self.until = self.stamp = 0
+        self.ranked: list[tuple[int, str, Upgrade]] = []
+
+    def made_from(self, deployment: Deployment, exposures: Sequence[Exposure]) -> bool:
+        return (self.exposures == exposures and self.criticality == deployment.criticality
+                and self.windows == deployment.windows and self.packages == deployment.packages)
+
+    def refresh(self, deployment_id: str, packages: dict[str, Package], day: int,
+                stamp: int) -> None:
+        """Re-evaluate the pairs whose package has changed or whose weights have by `day`."""
+        since, until = 0, NEVER
+        for name, pair in self.pairs.items():
+            if pair.package is not packages[name] or not pair.since <= day < pair.until:
+                pair.evaluate(deployment_id, name, packages[name], day)
+            since = max(since, pair.since)
+            until = min(until, pair.until)
+        self.since, self.until, self.stamp = since, until, stamp
+        self.ranked = sorted((-pair.score, name, pair.upgrade)
+                             for name, pair in self.pairs.items() if pair.upgrade)
+
+
+class Memo:
+    """What one state's plans can share; make a new one for a new state (reset, import), where an
+    advisory id may name another package. Plans are the same with or without it."""
+
+    def __init__(self) -> None:
+        self.packages: dict[str, Package] = {}
+        self.fleet: dict[str, Fleet] = {}
+        self.stamp = 0      # grows whenever a package is read afresh
+
+
+def plan(inp: PlanInput, memo: Memo | None = None) -> list[Upgrade]:
     """The upgrades for `inp.day`, at most `inp.slots`, one per deployment and package.
 
     Every pair with an exposure that some upgrade can close today is a candidate, so fewer than
     `slots` upgrades means there is no other such pair (spec §1, rule 4).
     """
-    by_package, known = _advisories(inp)
-    newest_covered = {
-        package for package, found in by_package.items()
-        if any(k.spans and k.spans[-1][1] == len(inp.releases[package]) for k in found)}
-    ranked = []
-    waits: dict[str, int] = {}
-    for (deployment_id, package), exposed in _exposed_today(inp, known).items():
-        deployment = inp.deployments[deployment_id]
-        releases = inp.releases[package]
-        first = bisect_right(releases, deployment.packages[package])
-        if first == len(releases):
+    memo = memo or Memo()
+    day, weekday = inp.day, inp.day % 7
+    packages = _packages(inp, memo)
+    queues = []
+    for deployment_id, deployment in inp.deployments.items():
+        exposures = inp.exposures.get(deployment_id)
+        if weekday not in deployment.windows or not exposures:
             continue
-        if package in newest_covered:
-            best = _search(by_package[package], exposed, deployment.criticality, first,
-                           len(releases))
-            if best is None:
-                continue
-        else:       # the newest release closes everything and opens nothing
-            best = sum(exposed.values()), len(releases) - 1, True
-        gain, index, clears = best
-        wait = waits.get(deployment_id)
-        if wait is None:
-            wait = waits[deployment_id] = _wait(deployment, inp.day)
-        rank = gain * (WAIT_BONUS - 1 + wait) * (CLEARS_ALL if clears else 1)
-        ranked.append((-rank, deployment_id, package, releases[index]))
-    return [Upgrade(deployment_id, package, version)
-            for _, deployment_id, package, version in nsmallest(inp.slots, ranked)]
+        fleet = memo.fleet.get(deployment_id)
+        if fleet is None or not fleet.made_from(deployment, exposures):
+            fleet = memo.fleet[deployment_id] = Fleet(deployment, tuple(exposures),
+                                                      inp.advisories, fleet)
+        if fleet.stamp != memo.stamp or not fleet.since <= day < fleet.until:
+            fleet.refresh(deployment_id, packages, day, memo.stamp)
+        queues.append(_queue(fleet.ranked, deployment_id, fleet.factor[weekday]))
+    return [entry[-1] for entry in islice(merge(*queues), inp.slots)]
 
 
-def _advisories(inp: PlanInput) -> tuple[dict[str, list[Known]], dict[str, tuple[str, Known]]]:
-    """The advisories on released packages, by package and by id."""
-    by_package: dict[str, list[Known]] = {}
-    known: dict[str, tuple[str, Known]] = {}
+def _queue(ranked: list, deployment_id: str, factor: int) -> Iterator[tuple]:
+    """A deployment's upgrades in plan order, comparable with every other deployment's."""
+    for score, package, upgrade in ranked:
+        yield score * factor, deployment_id, package, upgrade
+
+
+def _packages(inp: PlanInput, memo: Memo) -> dict[str, Package]:
+    """Every released package that has advisories, read afresh only if it changed."""
+    advisories: dict[str, list[Advisory]] = {}
     for advisory in inp.advisories.values():
-        releases = inp.releases.get(advisory.package)
+        advisories.setdefault(advisory.package, []).append(advisory)
+    packages = {}
+    for name, found in advisories.items():
+        releases = inp.releases.get(name)
         if not releases:
             continue
-        exploited = advisory.exploited_day is not None and advisory.exploited_day <= inp.day
-        found = Known(advisory.advisory_id, advisory.severity * (EXPLOITED if exploited else 1),
-                      _spans(advisory, releases))
-        by_package.setdefault(advisory.package, []).append(found)
-        known[advisory.advisory_id] = advisory.package, found
-    return by_package, known
-
-
-def _exposed_today(inp: PlanInput,
-                   known: dict[str, tuple[str, Known]]) -> dict[tuple[str, str], dict[str, int]]:
-    """The open exposures on deployments whose windows include the day: for each (deployment,
-    package), the value of each by advisory id."""
-    weekday = inp.day % 7
-    today = {d: row for d, row in inp.deployments.items() if weekday in row.windows}
-    pairs: dict[tuple[str, str], dict[str, int]] = {}
-    for exposure in inp.exposures:
-        deployment = today.get(exposure.deployment_id)
-        if deployment is None:
-            continue
-        package, advisory = known[exposure.advisory_id]
-        days_in_time = exposure.fix_by - inp.day + 1        # of today and the AHEAD - 1 after it
-        if days_in_time >= AHEAD:
-            lateness = AHEAD
-        elif days_in_time > 0:
-            lateness = OVERDUE * AHEAD - (OVERDUE - 1) * days_in_time
-        else:
-            lateness = OVERDUE * AHEAD
-        value = deployment.criticality * advisory.urgency * lateness
-        pair = (exposure.deployment_id, package)
-        if pair in pairs:
-            pairs[pair][exposure.advisory_id] = value
-        else:
-            pairs[pair] = {exposure.advisory_id: value}
-    return pairs
+        package = memo.packages.get(name)
+        if (package is None or not package.since <= inp.day < package.until
+                or package.advisories != found or package.releases != tuple(releases)):
+            package = memo.packages[name] = Package(releases, found, inp.day)
+            memo.stamp += 1
+        packages[name] = package
+    return packages
 
 
 def _spans(advisory: Advisory, releases: Sequence[Version]) -> list[Span]:
@@ -138,7 +236,7 @@ def _spans(advisory: Advisory, releases: Sequence[Version]) -> list[Span]:
     return merged
 
 
-def _search(advisories: list[Known], exposed: dict[str, int], criticality: int, first: int,
+def _search(advisories, exposed: dict[str, int], criticality: int, first: int,
             count: int) -> tuple[int, int, bool] | None:
     """The best release to move a pair to, among indices `first` to `count - 1`, as (weight it
     closes less weight it opens, index, whether it leaves no exposure); None if none closes any.

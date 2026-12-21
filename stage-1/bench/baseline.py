@@ -8,7 +8,7 @@ from exposure.model import PlanInput, Upgrade
 def plan(inp: PlanInput) -> list[Upgrade]:
     weekday = inp.day % 7
     candidates = []
-    for exposure in inp.exposures:
+    for exposure in (e for held in inp.exposures.values() for e in held):
         deployment = inp.deployments[exposure.deployment_id]
         if weekday not in deployment.windows:
             continue

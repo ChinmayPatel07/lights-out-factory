@@ -84,10 +84,11 @@ class SimWorld(world_1.World):
                               for r in row["ranges"]),
                         row["severity"], row["likelihood"], row["day"], row["exploited_day"])
             for a, row in self.advisories.items()}
-        exposures = [
-            Exposure(d, a, e["opened_day"],
-                     world_1.fix_by(e["opened_day"], self.advisories[a]["severity"]))
-            for d, held in self.open.items() for a, e in held.items()]
+        exposures = {
+            d: tuple(Exposure(d, a, e["opened_day"],
+                              world_1.fix_by(e["opened_day"], self.advisories[a]["severity"]))
+                     for a, e in held.items())
+            for d, held in self.open.items() if held}
         return PlanInput(day, slots, deployments, releases, advisories, exposures)
 
 
