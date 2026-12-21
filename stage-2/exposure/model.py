@@ -1,31 +1,39 @@
-"""Plain domain values shared by the service and the planner."""
+"""Plain domain values shared by the service and the planner.
+
+A package is its ecosystem and its name. Versions are order keys from `versions.key`, compared
+only within one package's ecosystem.
+"""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from .versions import Version, inside
+from .versions import VersionKey
+
+Package = tuple[str, str]  # (ecosystem, name)
 
 
 @dataclass(frozen=True)
 class Range:
-    introduced: Version | None
-    fixed: Version | None
+    introduced: VersionKey | None
+    fixed: VersionKey | None
 
-    def contains(self, version: Version) -> bool:
-        return inside(version, self.introduced, self.fixed)
+    def contains(self, version: VersionKey) -> bool:
+        if self.introduced is not None and version < self.introduced:
+            return False
+        return self.fixed is None or version < self.fixed
 
 
 @dataclass(frozen=True)
 class Advisory:
     advisory_id: str
-    package: str
+    package: Package
     ranges: tuple[Range, ...]
     severity: int
     likelihood: int
     published_day: int
     exploited_day: int | None
 
-    def affects(self, version: Version) -> bool:
+    def affects(self, version: VersionKey) -> bool:
         return any(r.contains(version) for r in self.ranges)
 
 
@@ -34,7 +42,7 @@ class Deployment:
     deployment_id: str
     criticality: int
     windows: frozenset[int]
-    packages: Mapping[str, Version]
+    packages: Mapping[Package, VersionKey]
 
 
 @dataclass(frozen=True)
@@ -46,17 +54,23 @@ class Exposure:
 
 
 @dataclass(frozen=True)
-class PlanInput:
+class PlanInput:  # pylint: disable=too-many-instance-attributes
     day: int
     slots: int
     deployments: Mapping[str, Deployment]
-    releases: Mapping[str, Sequence[Version]]  # per package, ascending
+    releases: Mapping[Package, Sequence[VersionKey]]  # ascending; yanked releases left out
     advisories: Mapping[str, Advisory]
     exposures: Mapping[str, Sequence[Exposure]]  # per deployment; absent when it has none
+    frozen: frozenset[str]  # deployments frozen on `day`: no upgrade for them
 
 
 @dataclass(frozen=True)
 class Upgrade:
     deployment_id: str
-    package: str
-    version: Version
+    package: Package
+    version: VersionKey
+
+
+def shares_slots(package: Package) -> bool:
+    """Whether upgrades of this package to one version take one slot together."""
+    return package[0] != "plain"
