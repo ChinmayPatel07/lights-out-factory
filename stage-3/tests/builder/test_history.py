@@ -163,3 +163,13 @@ def test_as_of_outside_the_days_is_refused(tmp_path, raw):
         status, body = call(service, "ops", "GET", path, query=f"as_of={raw}")
         assert (status, body["error"]["code"]) == (422, "validation_failed"), path
     assert call(service, "ops", "GET", "/summary", query="as_of=005")[1]["day"] == 5
+
+
+def test_as_of_reaches_a_huge_highest_day(tmp_path):
+    service = Service(str(tmp_path / "journal.jsonl"))
+    reset(service)
+    huge = 10 ** 30
+    call(service, "feed", "POST", "/releases", {"package": "x", "version": "1.0.0", "day": huge})
+    assert call(service, "ops", "GET", "/summary", query=f"as_of={huge}")[1]["day"] == huge
+    assert call(service, "ops", "GET", "/summary", query=f"as_of={huge - 1}")[1]["day"] == huge - 1
+    assert call(service, "ops", "GET", "/summary", query=f"as_of={huge + 1}")[0] == 422

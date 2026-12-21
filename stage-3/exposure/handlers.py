@@ -291,7 +291,8 @@ def _as_of(state: State, raw: str | None) -> int | None:
     if raw is None:
         return None
     digits = raw.lstrip("0") or "0"
-    if not (raw.isascii() and raw.isdigit() and len(digits) <= 18) \
+    # Days are unbounded, so compare lengths before converting a long digit string.
+    if not (raw.isascii() and raw.isdigit() and len(digits) <= len(str(state.highest_day))) \
             or not state.history_floor <= int(digits) <= state.highest_day:
         raise invalid(f"as_of must be a day from {state.history_floor} to {state.highest_day}")
     return int(digits)
