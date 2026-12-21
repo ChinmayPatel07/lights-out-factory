@@ -10,7 +10,14 @@ from v_client import Container
 LIMIT = 1.0
 TEAMS = [f"t{i:02}" for i in range(20)]
 FLEET = [(f"d{i:03}", TEAMS[i % 20], 1 + i % 5, list(range(7))) for i in range(300)]
-PACKAGES = [f"pkg-{i:03}" for i in range(100)]
+ECOSYSTEMS = ["plain", "wren", "heron", "crane"]
+# 100 packages; each name exists in all four ecosystems.
+PACKAGES = [f"{ECOSYSTEMS[i % 4]}/pkg-{i // 4:03}" for i in range(100)]
+TEXT = {"plain": "1.{}.0", "wren": "1.{}.0", "heron": "1.{}", "crane": "1.{}-1"}
+
+
+def version(package, i):
+    return TEXT[package.split("/")[0]].format(i)
 
 
 def together(fn, items):
@@ -30,15 +37,20 @@ def build(api, exposed):
     """Worst case: every deployment runs 30 packages, each with six open advisories."""
     api.reset(teams=TEAMS, deployments=FLEET)
     rng = random.Random(1)
-    releases = [(p, f"1.{i}.0") for p in PACKAGES for i in range(30)]
+    releases = [(p, version(p, i)) for p in PACKAGES for i in range(30)]
     assert_fast(together(lambda r: api.release(*r), releases), "releases", status=201)
-    top = "1.29.0" if exposed == "all" else "1.10.0"
-    advisories = [(f"ADV-{i:03}", PACKAGES[i % 100], [(None, top)], rng.randrange(101),
+    top = 29 if exposed == "all" else 10
+    advisories = [(f"ADV-{i:03}", PACKAGES[i % 100], [(None, version(PACKAGES[i % 100], top))],
+                   rng.randrange(101),
                    rng.randrange(1001)) for i in range(600)]
     assert_fast(together(lambda a: api.advisory(*a), advisories), "advisories", status=201)
-    scans = [(d, {p: f"1.{rng.randrange(5)}.0" for p in rng.sample(PACKAGES, 30)})
+    scans = [(d, {p: version(p, rng.randrange(5)) for p in rng.sample(PACKAGES, 30)})
              for d, *_ in FLEET]
     assert_fast(together(lambda s: api.scan(*s), scans), "scans", status=200)
+    yanks = [(p, version(p, i)) for p in PACKAGES for i in (7, 28)]
+    assert_fast(together(lambda y: api.yank(*y), yanks), "yanks", status=200)
+    freezes = [(d, start, start + 3) for d, *_ in FLEET for start in (2, 20, 40, 90)]
+    assert_fast(together(lambda f: api.freeze(*f), freezes), "freezes", status=201)
 
 
 @pytest.fixture(scope="module", params=["all", "some"])
@@ -51,6 +63,8 @@ def full(request, api):
 
 def test_reads_in_parallel(full):
     for path in ["/summary", "/exposures?limit=500", "/exposures?after=d250/ADV-100&limit=500",
+                 "/exposures?ecosystem=crane&limit=500", "/exposures?ecosystem=heron&limit=50",
+                 "/exposures?ecosystem=wren&after=d299/ADV-599&limit=500", "/dashboard",
                  "/deployments/d123", "/exposures?deployment_id=d299&limit=500"]:
         assert_fast([full.get(path)], path + " alone", status=200)
         assert_fast(together(lambda _: full.get(path), range(50)), path + " x50", status=200)
@@ -69,11 +83,16 @@ def test_plans(full):
 def test_mixed_load(full):
     def one(i):
         d = f"d{i % 300:03}"
-        kind = i % 8
+        kind = i % 10
+        if kind == 8:
+            return full.freeze(d, 100 + i // 8, 102 + i // 8, 100 + i // 8)
+        if kind == 9:
+            return full.yank(PACKAGES[i % 100], version(PACKAGES[i % 100], 9 + i // 100),
+                             100 + i // 8)
         if kind == 0:
             return full.plan(100 + i // 8, 50)
         if kind == 1:
-            return full.scan(d, {PACKAGES[i % 100]: "1.2.0"}, 100 + i // 8)
+            return full.scan(d, {PACKAGES[i % 100]: version(PACKAGES[i % 100], 2)}, 100 + i // 8)
         if kind == 2:
             return full.change(d, 100 + i // 8, criticality=1 + i % 5)
         if kind == 3:
@@ -84,7 +103,8 @@ def test_mixed_load(full):
             return full.exploited(f"ADV-{i // 8 % 600:03}", 100 + i // 8)
         if kind == 6:
             return full.get(f"/deployments/{d}")
-        return full.advisory(f"X{i}", PACKAGES[i % 100], [(None, "1.29.0")], day=100 + i // 8)
+        return full.advisory(f"X{i}", PACKAGES[i % 100], [(None, version(PACKAGES[i % 100], 29))],
+                             day=100 + i // 8)
 
     replies = together(one, range(400))
     assert all(r.status < 500 for r in replies)

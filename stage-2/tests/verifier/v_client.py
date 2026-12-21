@@ -12,6 +12,11 @@ import uuid
 FEED, SCANNER, OPS = "feed-tok", "scan-tok", "ops-tok"
 
 
+def named(package):
+    ecosystem, _, name = package.rpartition("/")
+    return {"ecosystem": ecosystem, "package": name} if ecosystem else {"package": name}
+
+
 class Reply:
     def __init__(self, status, raw, elapsed):
         self.status, self.raw, self.elapsed = status, raw, elapsed
@@ -95,11 +100,12 @@ class Api:
         return body
 
     def release(self, package, version, day=0, **kw):
-        return self.post("/releases", {"package": package, "version": version, "day": day},
+        """`package` is "name" (ecosystem omitted) or "ecosystem/name", here and below."""
+        return self.post("/releases", {**named(package), "version": version, "day": day},
                          token=FEED, **kw)
 
     def advisory(self, advisory_id, package, ranges, severity=75, likelihood=100, day=0, **kw):
-        body = {"advisory_id": advisory_id, "package": package,
+        body = {"advisory_id": advisory_id, **named(package),
                 "ranges": [{"introduced": a, "fixed": b} for a, b in ranges],
                 "severity": severity, "likelihood": likelihood, "day": day}
         return self.post("/advisories", body, token=FEED, **kw)
@@ -108,9 +114,16 @@ class Api:
         return self.post(f"/advisories/{advisory_id}/exploited", {"day": day}, token=FEED, **kw)
 
     def scan(self, deployment_id, packages, day=0, **kw):
-        body = {"day": day,
-                "packages": [{"package": p, "version": v} for p, v in packages.items()]}
+        body = {"day": day, "packages": [{**named(p), "version": v} for p, v in packages.items()]}
         return self.post(f"/deployments/{deployment_id}/scans", body, token=SCANNER, **kw)
+
+    def yank(self, package, version, day=0, **kw):
+        return self.post("/yanks", {**named(package), "version": version, "day": day},
+                         token=FEED, **kw)
+
+    def freeze(self, deployment_id, start, until, day=0, token=OPS, **kw):
+        body = {"deployment_id": deployment_id, "from": start, "until": until, "day": day}
+        return self.post("/freezes", body, token=token, **kw)
 
     def change(self, deployment_id, day, **fields):
         return self.post(f"/deployments/{deployment_id}/changes", {"day": day, **fields})

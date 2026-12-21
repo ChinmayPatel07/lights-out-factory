@@ -1,13 +1,16 @@
-"""Independent reference model of the specification, used to predict every answer."""
+"""Independent reference model of stages 1 and 2, used to predict every answer."""
+import v_versions as vv
 
 
-def ver(text):
-    return tuple(int(x) for x in text.split("."))
+def key_of(package):
+    """"name" or "ecosystem/name" as (ecosystem, name)."""
+    ecosystem, _, name = package.rpartition("/")
+    return ecosystem or "plain", name
 
 
-def inside(version, ranges):
-    v = ver(version)
-    return any((a is None or v >= ver(a)) and (b is None or v < ver(b)) for a, b in ranges)
+def inside(ecosystem, version, ranges):
+    return any((a is None or vv.compare(ecosystem, version, a) >= 0)
+               and (b is None or vv.compare(ecosystem, version, b) < 0) for a, b in ranges)
 
 
 def fix_days(severity):
@@ -19,18 +22,23 @@ class Oracle:
         """deployments: [(deployment_id, team_id, criticality, windows)]"""
         self.day = 0
         self.deployments = {d: {"team": t, "crit": c, "windows": list(w), "packages": {},
-                                "last_scan": None} for d, t, c, w in deployments}
-        self.releases = {}
+                                "last_scan": None, "freezes": []} for d, t, c, w in deployments}
+        self.releases = {}      # (ecosystem, name) -> [version as released]
+        self.yanked = []        # (key, version as released)
         self.advisories = {}
-        self.open = {}  # (deployment_id, advisory_id) -> (opened_day, fix_by)
+        self.open = {}          # (deployment_id, advisory_id) -> (opened_day, fix_by)
         self.planned = set()
 
+    def same_release(self, key, version):
+        """The released spelling of this version, or None."""
+        return next((r for r in self.releases.get(key, ())
+                     if vv.compare(key[0], r, version) == 0), None)
+
     def _sync(self, day):
-        """Open and close exposures after a change to what runs or to the advisories."""
         for d, dep in self.deployments.items():
             for a, adv in self.advisories.items():
-                running = dep["packages"].get(adv["package"])
-                holds = running is not None and inside(running, adv["ranges"])
+                running = dep["packages"].get(adv["key"])
+                holds = running is not None and inside(adv["key"][0], running, adv["ranges"])
                 if holds and (d, a) not in self.open:
                     self.open[(d, a)] = (day, day + fix_days(adv["severity"]))
                 elif not holds:
@@ -42,11 +50,33 @@ class Oracle:
 
     # Each mutator returns (status, error code).
     def release(self, package, version, day):
+        key = key_of(package)
         if day < self.day:
             return 409, "stale_time"
-        if version in self.releases.get(package, ()):
+        if self.same_release(key, version) is not None:
             return 409, "already_released"
-        self.releases.setdefault(package, set()).add(version)
+        self.releases.setdefault(key, []).append(version)
+        return self._accept(day, 201)
+
+    def yank(self, package, version, day):
+        key = key_of(package)
+        if day < self.day:
+            return 409, "stale_time"
+        released = self.same_release(key, version)
+        if released is None:
+            return 409, "unknown_release"
+        if (key, released) in self.yanked:
+            return 409, "already_yanked"
+        self.yanked.append((key, released))
+        return self._accept(day, 200)
+
+    def freeze(self, deployment_id, start, until, day, team):
+        if day < self.day:
+            return 409, "stale_time"
+        dep = self.deployments.get(deployment_id)
+        if dep is None or (team is not None and dep["team"] != team):
+            return 404, "not_found"
+        dep["freezes"].append((start, until))
         return self._accept(day, 201)
 
     def advisory(self, aid, package, ranges, severity, likelihood, day):
@@ -54,7 +84,7 @@ class Oracle:
             return 409, "stale_time"
         if aid in self.advisories:
             return 409, "already_exists"
-        self.advisories[aid] = {"package": package, "ranges": ranges, "severity": severity,
+        self.advisories[aid] = {"key": key_of(package), "ranges": ranges, "severity": severity,
                                 "likelihood": likelihood, "published": day, "exploited": None}
         self._sync(day)
         return self._accept(day, 201)
@@ -74,9 +104,9 @@ class Oracle:
             return 404, "not_found"
         if day < self.day:
             return 409, "stale_time"
-        if any(v not in self.releases.get(p, ()) for p, v in packages.items()):
+        if any(self.same_release(key_of(p), v) is None for p, v in packages.items()):
             return 409, "unknown_release"
-        self.deployments[d]["packages"] = dict(packages)
+        self.deployments[d]["packages"] = {key_of(p): v for p, v in packages.items()}
         self.deployments[d]["last_scan"] = day
         self._sync(day)
         return self._accept(day, 200)
@@ -100,42 +130,60 @@ class Oracle:
         self.planned.add(day)
         return self._accept(day, 201)
 
+    def frozen(self, d, day):
+        return any(a <= day <= b for a, b in self.deployments[d]["freezes"])
+
+    def targets(self, key, running):
+        """Released, not yanked, newer than `running`."""
+        return [v for v in self.releases[key]
+                if (key, v) not in self.yanked and vv.compare(key[0], v, running) > 0]
+
     def check_plan(self, day, slots, upgrades):
-        """Rules 3 and 4 of section 1."""
-        assert len(upgrades) <= slots, f"{len(upgrades)} upgrades for {slots} slots"
-        used = set()
+        """Rules 3 and 4 of section 1 as stage 2 changes them."""
+        used, groups, plain = set(), [], 0
         for u in upgrades:
-            d, package, version = u["deployment_id"], u["package"], u["version"]
+            d, key, version = u["deployment_id"], (u["ecosystem"], u["package"]), u["version"]
             dep = self.deployments[d]
             assert day % 7 in dep["windows"], f"{u}: day {day} not in windows {dep['windows']}"
-            assert package in dep["packages"], f"{u}: package not run"
-            assert version in self.releases[package], f"{u}: not released"
-            assert ver(version) > ver(dep["packages"][package]), f"{u}: not newer"
-            assert (d, package) not in used, f"{u}: second upgrade of this pair"
-            used.add((d, package))
-        if len(upgrades) < slots:
+            assert not self.frozen(d, day), f"{u}: frozen {dep['freezes']} on {day}"
+            assert key in dep["packages"], f"{u}: package not run"
+            released = self.same_release(key, version)
+            assert released is not None, f"{u}: not released"
+            assert version == released, f"{u}: not written as released ({released}), D-16"
+            assert (key, released) not in self.yanked, f"{u}: yanked"
+            assert vv.compare(key[0], version, dep["packages"][key]) > 0, f"{u}: not newer"
+            assert (d, key) not in used, f"{u}: second upgrade of this pair"
+            used.add((d, key))
+            if key[0] == "plain":
+                plain += 1
+            elif (key, released) not in groups:
+                groups.append((key, released))
+        cost = plain + len(groups)
+        assert cost <= slots, f"{cost} slots used of {slots}"
+        if cost < slots:
             for d, a in self.open:
                 dep, adv = self.deployments[d], self.advisories[a]
-                package = adv["package"]
-                if day % 7 not in dep["windows"] or (d, package) in used:
+                key = adv["key"]
+                if day % 7 not in dep["windows"] or self.frozen(d, day) or (d, key) in used:
                     continue
-                running = ver(dep["packages"][package])
-                better = [v for v in self.releases[package]
-                          if ver(v) > running and not inside(v, adv["ranges"])]
-                assert not better, (f"rule 4: {len(upgrades)}/{slots} used but {d} {package} "
+                better = [v for v in self.targets(key, dep["packages"][key])
+                          if not inside(key[0], v, adv["ranges"])]
+                assert not better, (f"rule 4: {cost}/{slots} used but {d} {key} "
                                     f"could close {a} with {better}")
 
     # -- expected reads ----------------------------------------------------
-    def exposure_list(self, team=None):
+    def exposure_list(self, team=None, ecosystem=None):
         out = []
         for (d, a), (opened, fix_by) in sorted(self.open.items()):
             dep, adv = self.deployments[d], self.advisories[a]
             if team is not None and dep["team"] != team:
                 continue
-            out.append({"deployment_id": d, "advisory_id": a, "package": adv["package"],
-                        "version": dep["packages"][adv["package"]], "opened_day": opened,
-                        "fix_by": fix_by, "exploited": adv["exploited"] is not None,
-                        "overdue": self.day > fix_by})
+            if ecosystem is not None and adv["key"][0] != ecosystem:
+                continue
+            out.append({"deployment_id": d, "advisory_id": a, "ecosystem": adv["key"][0],
+                        "package": adv["key"][1], "version": dep["packages"][adv["key"]],
+                        "opened_day": opened, "fix_by": fix_by,
+                        "exploited": adv["exploited"] is not None, "overdue": self.day > fix_by})
         return out
 
     def summary(self):
@@ -154,6 +202,6 @@ class Oracle:
         dep = self.deployments[d]
         return {"deployment_id": d, "team_id": dep["team"], "criticality": dep["crit"],
                 "windows": dep["windows"],
-                "packages": [{"package": p, "version": v}
-                             for p, v in sorted(dep["packages"].items())],
+                "packages": [{"ecosystem": e, "package": p, "version": v}
+                             for (e, p), v in sorted(dep["packages"].items())],
                 "last_scan_day": dep["last_scan"]}
