@@ -181,15 +181,19 @@ def test_importing_a_whole_stage_1_quarter_at_volume(image):
         new.remove()
 
 
+@pytest.mark.parametrize("rest_days", [0, 1], ids=["every-day", "six-days-a-week"])
 @pytest.mark.parametrize("ecosystems", [["plain"], ["heron"], ECOSYSTEMS], ids="-".join)
-def test_plans_when_hardly_two_exposures_are_alike(image, ecosystems):
+def test_plans_when_hardly_two_exposures_are_alike(image, ecosystems, rest_days):
     """Varied ranges, versions and fix-by days, a cold start and changes between plans: what
     a planner can reuse from an earlier plan is at its smallest."""
     packages = [f"{ecosystems[i % len(ecosystems)]}/pkg-{i:03}" for i in range(100)]
     box = Container(image)
     try:
         api, rng = box.api, random.Random(7)
-        api.reset(teams=TEAMS, deployments=FLEET)
+        # With a rest day, no two consecutive days have the same deployments to upgrade.
+        api.reset(teams=TEAMS, deployments=[
+            (d, t, c, [day for day in w if not rest_days or day != i % 7])
+            for i, (d, t, c, w) in enumerate(FLEET)])
         together(lambda r: api.release(*r),
                  [(p, version(p, i)) for p in packages for i in range(30)])
         scans = [(d, {p: version(p, rng.randrange(15)) for p in rng.sample(packages, 30)})
