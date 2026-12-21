@@ -4,9 +4,9 @@ The journal's lines are every event since the reset plus every stored retry resp
 them rebuilds exactly the exporting service. The keyed digest makes any document this image did not
 produce, including an altered one, fail to import.
 
-The journal grows with every plan, so the document is kept up to date line by line as the journal
-is written (`Exporter`); an export then only finishes the compressed stream instead of encoding the
-whole quarter again.
+The journal grows with every plan, so the document is built incrementally (`Exporter`): an export
+compresses and signs only the lines written since the previous export, and nothing of this is
+done while answering the requests that write them.
 """
 
 import base64
@@ -31,21 +31,23 @@ MAX_JOURNAL_BYTES = 1 << 30
 
 
 class Exporter:
-    """The export document of a journal, maintained as each line is appended."""
+    """The export document of a journal; lines are absorbed into it when an export needs them."""
 
     def __init__(self, lines: list[str]):
         self._mac = hmac.new(_KEYS[FORMAT], digestmod=hashlib.sha256)
         self._compressor = zlib.compressobj(1)
         self._compressed = bytearray()
-        for line in lines:
-            self.add(line)
+        self._pending = list(lines)
 
     def add(self, line: str) -> None:
-        data = line.encode("utf-8") + b"\n"
-        self._mac.update(data)
-        self._compressed += self._compressor.compress(data)
+        self._pending.append(line)
 
     def document(self) -> bytes:
+        if self._pending:
+            data = "".join(line + "\n" for line in self._pending).encode("utf-8")
+            self._pending = []
+            self._mac.update(data)
+            self._compressed += self._compressor.compress(data)
         compressed = bytes(self._compressed) + self._compressor.copy().flush()
         return json.dumps({"format": FORMAT,
                            "journal": base64.b64encode(compressed).decode("ascii"),

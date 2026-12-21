@@ -134,3 +134,15 @@ def test_a_stage_1_document_still_imports(tmp_path):
     assert answer.status == 204
     stale = post(service, "feed", "/releases", {"package": "lib", "version": "1.1.0", "day": 1}, "x")
     assert stale.status == 409
+
+
+def test_exports_between_writes_match_a_fresh_export(tmp_path):
+    """The export absorbs lines written since the previous export; the result is the same."""
+    path = tmp_path / "journal.jsonl"
+    service = Service(str(path))
+    populate(service)
+    first = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
+    post(service, "ops", "/plans", {"day": 4, "slots": 1000}, "p4")
+    later = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
+    assert later != first
+    assert later == Service(str(path)).handle(Request("GET", "/_test/export", "", {}, b"")).body
