@@ -100,6 +100,9 @@ class Handler(BaseHTTPRequestHandler):
                 return None
 
     def _send(self, status: int, body: bytes) -> None:
+        if self.request_version == "HTTP/0.9":  # a bare or unreadable request line: answer 1.1
+            self.request_version = self.protocol_version
+            self.close_connection = True
         self.send_response(status)
         if status != 204:
             self.send_header("Content-Type", "application/json")

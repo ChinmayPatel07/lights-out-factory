@@ -72,3 +72,15 @@ def test_malformed_chunk_is_refused(port):
                                 b"Transfer-Encoding: chunked\r\n\r\nzz\r\n")
     assert head.split(b" ")[1] == b"422"
     assert json.loads(body)["error"]["code"] == "validation_failed"
+
+
+@pytest.mark.parametrize("line", [b"garbage", b"GET /health HTTP/9"])
+def test_unreadable_request_line_gets_json(port, line):
+    head, body = exchange(port, line + b"\r\n\r\n")
+    assert head.split(b" ")[1] in (b"400", b"505")
+    assert json.loads(body)["error"]["code"] == "validation_failed"
+
+
+def test_versionless_request_line_gets_a_full_reply(port):
+    head, body = exchange(port, b"GET /health\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200") and json.loads(body) == {"status": "ok"}
