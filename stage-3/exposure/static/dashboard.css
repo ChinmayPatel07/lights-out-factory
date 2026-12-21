@@ -1,0 +1,80 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f5f6f8; --surface: #ffffff; --text: #16191d; --muted: #555d68; --line: #d5d9e0;
+  --accent: #1f55c4; --on-accent: #ffffff;
+  --hot: #a4161a; --hot-bg: #fde8e8; --late: #7a4a00; --late-bg: #fdf0d5; --calm-bg: #e8ebf0;
+  --s1: 0.25rem; --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem;
+  --radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111418; --surface: #1a1f25; --text: #e8ebef; --muted: #a9b2bd; --line: #333b45;
+    --accent: #8ab0ff; --on-accent: #0b1220;
+    --hot: #ffb3b3; --hot-bg: #4a1d20; --late: #ffd489; --late-bg: #45340f; --calm-bg: #2a313a;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 1rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.wrap { width: 100%; max-width: 72rem; margin: 0 auto; padding: 0 var(--s4); }
+.bar { background: var(--surface); border-bottom: 1px solid var(--line); padding: var(--s4) 0; }
+h1 { font-size: 1.375rem; margin: 0 0 var(--s3); }
+h1 span { color: var(--muted); font-weight: 400; }
+h2 { font-size: 1.125rem; margin: var(--s6) 0 var(--s3); }
+main { padding-bottom: var(--s6); }
+
+.controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s3); }
+.field { display: flex; flex-direction: column; gap: var(--s1); font-size: 0.875rem; color: var(--muted); }
+.grow { flex: 1 1 16rem; }
+input, select, button {
+  font: inherit; font-size: 1rem; min-height: 2.75rem; padding: var(--s2) var(--s3);
+  border: 1px solid var(--muted); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); min-width: 0;
+}
+button { cursor: pointer; font-weight: 600; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+.note { color: var(--muted); margin: var(--s4) 0 0; }
+.empty { padding: var(--s5); text-align: center; border: 1px dashed var(--line); border-radius: var(--radius); }
+.alert {
+  margin: var(--s4) 0 0; padding: var(--s3) var(--s4); border-radius: var(--radius);
+  background: var(--hot-bg); color: var(--hot); border: 1px solid currentColor;
+}
+.alert.warn { background: var(--late-bg); color: var(--late); }
+
+.tiles {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: var(--s3); margin: var(--s5) 0 0;
+}
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s3) var(--s4); min-width: 0; }
+.tile dt { font-size: 0.875rem; color: var(--muted); }
+.tile dd { margin: 0; font-size: 1.75rem; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tile.hot dd { color: var(--hot); }
+.tile.late dd { color: var(--late); }
+
+/* While a read is under way the old figures are not offered as current ones. */
+.loading .tile dd, .loading [data-testid="exposures"] { visibility: hidden; }
+
+.table { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+[data-testid="exposures"] { min-height: 1px; }
+.row {
+  display: grid; gap: var(--s3); padding: var(--s3) var(--s4); align-items: baseline;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 1.2fr) minmax(0, 0.8fr) 6.5rem;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+[data-testid="exposures"] .row { border-top: 1px solid var(--line); }
+.row.head { font-size: 0.875rem; font-weight: 600; color: var(--muted); }
+.badge { display: inline-block; padding: 0 var(--s2); border-radius: 999px; font-size: 0.875rem; font-weight: 600; background: var(--calm-bg); }
+.badge.exploited { background: var(--hot-bg); color: var(--hot); }
+.badge.overdue { background: var(--late-bg); color: var(--late); }
+
+@media (max-width: 46rem) {
+  .row.head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  [data-testid="exposures"] .row:first-child { border-top: 0; }
+  [role="cell"]::before { content: attr(data-label); display: block; font-size: 0.75rem; color: var(--muted); }
+}
