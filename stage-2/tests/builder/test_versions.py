@@ -67,3 +67,4 @@ def test_crane_tilde_and_end_rules():
     assert key("crane", "1~") < key("crane", "1") < key("crane", "1a") < key("crane", "1.") \
         < key("crane", "1+")
     assert key("crane", "1.0~~") < key("crane", "1.0~") < key("crane", "1.0~a")
+    assert key("crane", "0~-~2z") < key("crane", "0") == key("crane", "00-0")

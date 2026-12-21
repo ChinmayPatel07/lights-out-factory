@@ -4,9 +4,9 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from . import versions
 from .errors import invalid
-from .model import Range
+from .model import Package, Range
+from .versions import ECOSYSTEMS, VersionKey, key
 
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -62,15 +62,33 @@ def package(value: object, where: str) -> str:
     return value
 
 
-def version(value: object, where: str) -> versions.Version:
-    parsed = versions.parse(value)
-    if parsed is None:
-        raise invalid(f"{where} must be a version MAJOR.MINOR.PATCH")
-    return parsed
+def ecosystem(value: object, where: str) -> str:
+    if value not in ECOSYSTEMS:
+        raise invalid(f"{where} must be one of {', '.join(ECOSYSTEMS)}")
+    return value
 
 
-def optional_version(value: object, where: str) -> versions.Version | None:
-    return None if value is None else version(value, where)
+def version_text(value: object, where: str) -> str:
+    """Version text, checked against its ecosystem later by `version_key`."""
+    if not isinstance(value, str):
+        raise invalid(f"{where} must be a version string")
+    return value
+
+
+def optional_version_text(value: object, where: str) -> str | None:
+    return None if value is None else version_text(value, where)
+
+
+def version_key(eco: str, text: str, where: str) -> VersionKey:
+    found = key(eco, text)
+    if found is None:
+        raise invalid(f"{where} is not a {eco} version")
+    return found
+
+
+def package_of(fields: dict) -> Package:
+    """The (ecosystem, name) of parsed fields with an optional `ecosystem` (default plain)."""
+    return (fields.get("ecosystem", "plain"), fields["package"])
 
 
 def text(value: object, where: str) -> str:
@@ -94,21 +112,32 @@ def windows(value: object, where: str) -> list[int]:
     return parsed
 
 
-def range_(value: object, where: str) -> Range:
-    fields = obj(value, where, {"introduced": optional_version, "fixed": optional_version})
-    introduced, fixed = fields["introduced"], fields["fixed"]
-    if introduced is not None and fixed is not None and not introduced < fixed:
-        raise invalid(f"{where}.introduced must be older than fixed")
-    return Range(introduced, fixed)
+def ranges(eco: str) -> Validator:
+    """An advisory's ranges in `eco`, each as (published text dict, Range of keys)."""
+    def check_range(value: object, where: str) -> tuple[dict, Range]:
+        fields = obj(value, where, {"introduced": optional_version_text,
+                                    "fixed": optional_version_text})
+        bounds = [None if fields[name] is None else version_key(eco, fields[name], f"{where}.{name}")
+                  for name in ("introduced", "fixed")]
+        if bounds[0] is not None and bounds[1] is not None and not bounds[0] < bounds[1]:
+            raise invalid(f"{where}.introduced must be older than fixed")
+        return fields, Range(bounds[0], bounds[1])
+    return items(check_range, 1, 10)
 
 
-def running_packages(value: object, where: str) -> dict[str, versions.Version]:
-    """A scan's package list as {package: version}; a package listed twice is refused."""
-    entries = items(lambda item, at: obj(item, at, {"package": package, "version": version}),
-                    0)(value, where)
-    running: dict[str, versions.Version] = {}
-    for entry in entries:
-        if entry["package"] in running:
-            raise invalid(f"{where} lists {entry['package']!r} twice")
-        running[entry["package"]] = entry["version"]
+def running_packages(value: object, where: str) -> dict[Package, tuple[str, VersionKey]]:
+    """A scan's package list as {(ecosystem, name): (text, key)}; a package listed twice is
+    refused."""
+    def entry(item: object, at: str) -> dict:
+        fields = obj(item, at, {"package": package, "version": version_text},
+                     {"ecosystem": ecosystem})
+        fields["key"] = version_key(fields.get("ecosystem", "plain"), fields["version"],
+                                    f"{at}.version")
+        return fields
+    running: dict[Package, tuple[str, VersionKey]] = {}
+    for fields in items(entry, 0)(value, where):
+        name = package_of(fields)
+        if name in running:
+            raise invalid(f"{where} lists {name[0]} {name[1]} twice")
+        running[name] = (fields["version"], fields["key"])
     return running

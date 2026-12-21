@@ -13,7 +13,6 @@ from . import validate as v
 from .errors import conflict, invalid, not_found
 from .planner import plan
 from .state import State, team_caller
-from .versions import format_version
 
 
 def role_of(caller: str) -> str:
@@ -42,35 +41,60 @@ def check_advisory(state: State, caller: str, params: dict) -> None:  # pylint: 
 # ---- releases and advisories (§6, §7) -----------------------------------------------------------
 
 def parse_release(body: Any) -> dict:
-    return v.obj(body, "body", {"package": v.package, "version": v.version, "day": v.day})
+    """A release or yank body: a package in its ecosystem and one of its versions."""
+    parsed = v.obj(body, "body", {"package": v.package, "version": v.version_text, "day": v.day},
+                   {"ecosystem": v.ecosystem})
+    parsed["package"] = v.package_of(parsed)
+    parsed["key"] = v.version_key(parsed["package"][0], parsed["version"], "body.version")
+    return parsed
+
+
+def _named(package) -> dict:
+    return {"ecosystem": package[0], "package": package[1]}
 
 
 def decide_release(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
-    if (body["package"], body["version"]) in state.release_set:
+    if state.release_text(body["package"], body["key"]) is not None:
         raise conflict("already_released", "that package and version are already released")
-    return {"t": "release", "package": body["package"],
-            "version": format_version(body["version"]), "day": body["day"]}
+    return {"t": "release", **_named(body["package"]), "version": body["version"],
+            "day": body["day"]}
 
 
 def respond_release(state: State, event: dict) -> tuple[int, dict]:  # pylint: disable=unused-argument
-    return 201, {"release": {"package": event["package"], "version": event["version"],
-                             "day": event["day"]}}
+    return 201, {"release": {"ecosystem": event["ecosystem"], "package": event["package"],
+                             "version": event["version"], "day": event["day"]}}
+
+
+def decide_yank(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
+    released = state.release_text(body["package"], body["key"])
+    if released is None:
+        raise conflict("unknown_release", "that package and version have not been released")
+    if (body["package"], body["key"]) in state.yanked:
+        raise conflict("already_yanked", "that release is already yanked")
+    return {"t": "yank", **_named(body["package"]), "version": released, "day": body["day"]}
+
+
+def respond_yank(state: State, event: dict) -> tuple[int, dict]:  # pylint: disable=unused-argument
+    return 200, {"yank": {"ecosystem": event["ecosystem"], "package": event["package"],
+                          "version": event["version"], "day": event["day"]}}
 
 
 def parse_advisory(body: Any) -> dict:
-    return v.obj(body, "body", {
-        "advisory_id": v.identifier, "package": v.package, "ranges": v.items(v.range_, 1, 10),
-        "severity": v.integer(0, 100), "likelihood": v.integer(0, 1000), "day": v.day})
+    parsed = v.obj(body, "body", {
+        "advisory_id": v.identifier, "package": v.package, "ranges": lambda value, where: value,
+        "severity": v.integer(0, 100), "likelihood": v.integer(0, 1000), "day": v.day},
+        {"ecosystem": v.ecosystem})
+    parsed["package"] = v.package_of(parsed)
+    parsed["ranges"] = v.ranges(parsed["package"][0])(parsed["ranges"], "body.ranges")
+    return parsed
 
 
 def decide_advisory(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
     if body["advisory_id"] in state.advisories:
         raise conflict("already_exists", "an advisory with that id exists")
-    ranges = [{"introduced": _optional(r.introduced), "fixed": _optional(r.fixed)}
-              for r in body["ranges"]]
-    return {"t": "advisory", "advisory_id": body["advisory_id"], "package": body["package"],
-            "ranges": ranges, "severity": body["severity"], "likelihood": body["likelihood"],
-            "day": body["day"]}
+    return {"t": "advisory", "advisory_id": body["advisory_id"], **_named(body["package"]),
+            "ranges": [published for published, _ in body["ranges"]],
+            "severity": body["severity"], "likelihood": body["likelihood"], "day": body["day"]}
 
 
 def respond_advisory(state: State, event: dict) -> tuple[int, dict]:
@@ -102,12 +126,12 @@ def parse_scan(body: Any) -> dict:
 
 
 def decide_scan(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
-    for package, version in body["packages"].items():
-        if (package, version) not in state.release_set:
+    for package, (text, version) in body["packages"].items():
+        if state.release_text(package, version) is None:
             raise conflict("unknown_release",
-                           f"{package} {format_version(version)} has not been released")
+                           f"{package[0]} {package[1]} {text} has not been released")
     return {"t": "scan", "deployment_id": params["id"], "day": body["day"],
-            "packages": [[p, format_version(ver)] for p, ver in sorted(body["packages"].items())]}
+            "packages": [[p[0], p[1], text] for p, (text, _) in sorted(body["packages"].items())]}
 
 
 def parse_change(body: Any) -> dict:
@@ -165,6 +189,29 @@ def respond_token(state: State, event: dict) -> tuple[int, dict]:  # pylint: dis
     return 200, {"token": {**named, "day": event["day"]}}
 
 
+# ---- freezes (stage 2) --------------------------------------------------------------------------
+
+def parse_freeze(body: Any) -> dict:
+    parsed = v.obj(body, "body", {"deployment_id": v.identifier, "from": v.day,
+                                  "until": v.day, "day": v.day})
+    if parsed["from"] < parsed["day"]:
+        raise invalid("from must be at least day")
+    if parsed["until"] < parsed["from"]:
+        raise invalid("until must be at least from")
+    return parsed
+
+
+def decide_freeze(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
+    if not visible_deployment(state, caller, body["deployment_id"]):  # D-12: a state refusal
+        raise not_found(f"no deployment {body['deployment_id']!r}")
+    return {"t": "freeze", **body}
+
+
+def respond_freeze(state: State, event: dict) -> tuple[int, dict]:  # pylint: disable=unused-argument
+    return 201, {"freeze": {name: event[name] for name in ("deployment_id", "from", "until",
+                                                             "day")}}
+
+
 # ---- plans (§10) --------------------------------------------------------------------------------
 
 def parse_plan(body: Any) -> dict:
@@ -176,8 +223,9 @@ def decide_plan(state: State, caller: str, params: dict, body: dict) -> dict:  #
         raise conflict("already_planned", "that day already has a plan")
     upgrades = plan(state.plan_input(body["day"], body["slots"]), state.plan_memo)
     return {"t": "plan", "day": body["day"], "slots": body["slots"],
-            "upgrades": [{"deployment_id": u.deployment_id, "package": u.package,
-                          "version": format_version(u.version)} for u in upgrades]}
+            "upgrades": [{"deployment_id": u.deployment_id, **_named(u.package),
+                          "version": state.release_text(u.package, u.version)}
+                         for u in upgrades]}
 
 
 def respond_plan(state: State, event: dict) -> tuple[int, dict]:
@@ -192,13 +240,16 @@ def read_exposures(state: State, caller: str, params: dict, query: dict) -> dict
         raise not_found(f"no deployment {deployment_id!r}")
     limit = _limit(query.get("limit"))
     after = _after(query.get("after"))
+    ecosystem = query.get("ecosystem")
+    if ecosystem is not None:
+        v.ecosystem(ecosystem, "ecosystem")
     if deployment_id is not None:
         deployment_ids = [deployment_id]
     elif role_of(caller) == "team":
         deployment_ids = state.team_deployments[caller.split(":", 1)[1]]
     else:
         deployment_ids = state.deployment_order
-    keys, more = state.exposure_page(deployment_ids, after, limit)
+    keys, more = state.exposure_page(deployment_ids, ecosystem, after, limit)
     return {"exposures": [state.exposure_view(k) for k in keys], "has_more": more}
 
 
@@ -223,10 +274,6 @@ def read_summary(state: State, caller: str, params: dict, query: dict) -> dict: 
     return state.summary_view()
 
 
-def _optional(version) -> str | None:
-    return None if version is None else format_version(version)
-
-
 # ---- the route table ----------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -248,6 +295,10 @@ def _roles(*names: str) -> frozenset[str]:
 ROUTES = (
     Route("POST", "/releases", _roles("feed"),
           parse=parse_release, decide=decide_release, respond=respond_release),
+    Route("POST", "/yanks", _roles("feed"),
+          parse=parse_release, decide=decide_yank, respond=respond_yank),
+    Route("POST", "/freezes", _roles("ops", "team"),
+          parse=parse_freeze, decide=decide_freeze, respond=respond_freeze),
     Route("POST", "/advisories", _roles("feed"),
           parse=parse_advisory, decide=decide_advisory, respond=respond_advisory),
     Route("POST", "/advisories/{id}/exploited", _roles("feed"), check_path=check_advisory,

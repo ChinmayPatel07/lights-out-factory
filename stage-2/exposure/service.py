@@ -10,7 +10,7 @@ import traceback
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote
 
-from . import handlers, transfer
+from . import handlers, static, transfer
 from .errors import ApiError, conflict, invalid, not_found
 from .journal import Journal
 from .state import State, StoredResponse, parse_reset
@@ -29,6 +29,7 @@ class Request:
 class Response:
     status: int
     body: bytes = b""
+    content_type: str = "application/json"
 
 
 def encode(payload: dict) -> str:
@@ -73,6 +74,10 @@ class Service:
         self._state = replay(self._lines)
 
     def handle(self, request: Request) -> Response:
+        if request.method == "GET":
+            page = static.lookup(request.path)
+            if page is not None:  # the dashboard needs no token and no state
+                return Response(200, page[1], page[0])
         try:
             with self._lock:
                 return self._route(request)

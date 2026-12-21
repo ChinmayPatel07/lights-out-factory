@@ -83,8 +83,8 @@ def _crane(text: str) -> VersionKey | None:
 def _crane_part(part: str) -> tuple:
     """Alternating (non-digit run, digit run) pairs, then an empty non-digit run.
 
-    The trailing empty run makes a part that ends compare like one followed by empty runs, so a
-    longer part is newer unless what follows begins with "~".
+    Only the first non-digit run can be empty, so the trailing empty run meets a non-empty run of
+    a longer part: the longer part is newer unless that run begins with "~".
     """
     runs: list = []
     for letters, digits in _CRANE_RUNS.findall(part):
@@ -92,8 +92,6 @@ def _crane_part(part: str) -> tuple:
             continue
         runs.append(tuple(_crane_char(c) for c in letters) + (_CRANE_END,))
         runs.append(int(digits) if digits else 0)
-    while len(runs) >= 2 and runs[-2] == (_CRANE_END,) and runs[-1] == 0:
-        del runs[-2:]
     return tuple(runs) + ((_CRANE_END,),)
 
 

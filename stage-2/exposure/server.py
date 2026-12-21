@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
         headers = {name.lower(): value for name, value in self.headers.items()}
         response = self.server.service.handle(
             Request(self.command, url.path, url.query, headers, body))
-        self._send(response.status, response.body)
+        self._send(response.status, response.body, response.content_type)
 
     def _read_body(self) -> bytes | None:
         """The request body by Content-Length or chunked encoding; None when unreadable."""
@@ -99,13 +99,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.rfile.read(2) != b"\r\n":
                 return None
 
-    def _send(self, status: int, body: bytes) -> None:
+    def _send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
         if self.request_version == "HTTP/0.9":  # a bare or unreadable request line: answer 1.1
             self.request_version = self.protocol_version
             self.close_connection = True
         self.send_response(status)
         if status != 204:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
         # Headers, blank line and body leave in one write (end_headers would flush early).
         self._headers_buffer.append(b"\r\n")
