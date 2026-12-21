@@ -1,0 +1,115 @@
+"""Full data volume under the stated limits, 50 requests in flight, every one timed."""
+import json
+import random
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from v_client import Container
+
+LIMIT = 1.0
+TEAMS = [f"t{i:02}" for i in range(20)]
+FLEET = [(f"d{i:03}", TEAMS[i % 20], 1 + i % 5, list(range(7))) for i in range(300)]
+PACKAGES = [f"pkg-{i:03}" for i in range(100)]
+
+
+def together(fn, items):
+    with ThreadPoolExecutor(50) as pool:
+        return list(pool.map(fn, items))
+
+
+def assert_fast(replies, label, limit=LIMIT, status=None):
+    worst = max(r.elapsed for r in replies)
+    print(f"{label}: n={len(replies)} worst={worst:.3f}s bytes={len(replies[0].raw)}")
+    assert worst < limit, f"{label}: worst {worst:.3f}s"
+    if status:
+        assert {r.status for r in replies} == {status}, (label, replies[0])
+
+
+def build(api, exposed):
+    """Worst case: every deployment runs 30 packages, each with six open advisories."""
+    api.reset(teams=TEAMS, deployments=FLEET)
+    rng = random.Random(1)
+    releases = [(p, f"1.{i}.0") for p in PACKAGES for i in range(30)]
+    assert_fast(together(lambda r: api.release(*r), releases), "releases", status=201)
+    top = "1.29.0" if exposed == "all" else "1.10.0"
+    advisories = [(f"ADV-{i:03}", PACKAGES[i % 100], [(None, top)], rng.randrange(101),
+                   rng.randrange(1001)) for i in range(600)]
+    assert_fast(together(lambda a: api.advisory(*a), advisories), "advisories", status=201)
+    scans = [(d, {p: f"1.{rng.randrange(5)}.0" for p in rng.sample(PACKAGES, 30)})
+             for d, *_ in FLEET]
+    assert_fast(together(lambda s: api.scan(*s), scans), "scans", status=200)
+
+
+@pytest.fixture(scope="module", params=["all", "some"])
+def full(request, api):
+    build(api, request.param)
+    if request.param == "all":
+        assert api.summary()["open_exposures"] == 300 * 30 * 6
+    return api
+
+
+def test_reads_in_parallel(full):
+    for path in ["/summary", "/exposures?limit=500", "/exposures?after=d250/ADV-100&limit=500",
+                 "/deployments/d123", "/exposures?deployment_id=d299&limit=500"]:
+        assert_fast([full.get(path)], path + " alone", status=200)
+        assert_fast(together(lambda _: full.get(path), range(50)), path + " x50", status=200)
+    assert_fast(together(lambda i: full.get("/exposures", token=f"tok-t{i % 20:02}"),
+                         range(100)), "team exposures", status=200)
+
+
+def test_plans(full):
+    for i, slots in enumerate([1000, 1, 300, 1000, 0, 20]):
+        assert_fast([full.plan(1 + i, slots)], f"plan slots={slots}", status=201)
+    assert_fast(together(lambda _: full.plan(10, 1000), range(50)), "plans, one day x50")
+    days = together(lambda i: full.plan(11 + i, 1000), range(50))
+    assert_fast(days, "plans, fifty days at once")
+
+
+def test_mixed_load(full):
+    def one(i):
+        d = f"d{i % 300:03}"
+        kind = i % 8
+        if kind == 0:
+            return full.plan(100 + i // 8, 50)
+        if kind == 1:
+            return full.scan(d, {PACKAGES[i % 100]: "1.2.0"}, 100 + i // 8)
+        if kind == 2:
+            return full.change(d, 100 + i // 8, criticality=1 + i % 5)
+        if kind == 3:
+            return full.get("/summary")
+        if kind == 4:
+            return full.get("/exposures?limit=500")
+        if kind == 5:
+            return full.exploited(f"ADV-{i // 8 % 600:03}", 100 + i // 8)
+        if kind == 6:
+            return full.get(f"/deployments/{d}")
+        return full.advisory(f"X{i}", PACKAGES[i % 100], [(None, "1.29.0")], day=100 + i // 8)
+
+    replies = together(one, range(400))
+    assert all(r.status < 500 for r in replies)
+    assert_fast(replies, "mixed")
+
+
+def test_export_import_at_volume(full):
+    exported = full.get("/_test/export", token=None)
+    assert_fast([exported], "export", status=200)
+    seen = full.summary()
+    imported = full.call("POST", "/_test/import", raw=exported.raw)
+    assert_fast([imported], "import", limit=10.0, status=204)
+    assert full.summary() == seen
+
+
+def test_restart_at_volume(image):
+    box = Container(image)
+    try:
+        build(box.api, "all")
+        for day in range(1, 61):
+            assert box.api.plan(day, 1000).status == 201
+        seen = box.api.summary()
+        took = box.restart_hard()
+        print(f"healthy after restart in {took:.2f}s")
+        assert box.api.summary() == seen
+        assert_fast([box.api.get("/_test/export", token=None)], "export after 60 plans")
+    finally:
+        box.remove()
