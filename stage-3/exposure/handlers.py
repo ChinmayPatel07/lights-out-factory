@@ -41,12 +41,22 @@ def check_advisory(state: State, caller: str, params: dict) -> None:  # pylint: 
 
 # ---- releases and advisories (§6, §7) -----------------------------------------------------------
 
-def parse_release(body: Any) -> dict:
-    """A release or yank body: a package in its ecosystem and one of its versions."""
+def parse_yank(body: Any) -> dict:
+    """A yank body: a package in its ecosystem and one of its versions."""
     parsed = v.obj(body, "body", {"package": v.package, "version": v.version_text, "day": v.day},
                    {"ecosystem": v.ecosystem})
     parsed["package"] = v.package_of(parsed)
     parsed["key"] = v.version_key(parsed["package"][0], parsed["version"], "body.version")
+    return parsed
+
+
+def parse_release(body: Any) -> dict:
+    """A release body: a yank's fields and what the release requires (stage 3)."""
+    fields = body.get("requires", []) if isinstance(body, dict) else []
+    without = {name: value for name, value in body.items() if name != "requires"} \
+        if isinstance(body, dict) else body
+    parsed = parse_yank(without)
+    parsed["requires"] = v.requirements(*parsed["package"])(fields, "body.requires")
     return parsed
 
 
@@ -58,12 +68,17 @@ def decide_release(state: State, caller: str, params: dict, body: dict) -> dict:
     if state.release_text(body["package"], body["key"]) is not None:
         raise conflict("already_released", "that package and version are already released")
     return {"t": "release", **_named(body["package"]), "version": body["version"],
-            "day": body["day"]}
+            "day": body["day"],
+            "requires": [{"package": name, "range": published}
+                         for name, published, _ in body["requires"]]}
 
 
 def respond_release(state: State, event: dict) -> tuple[int, dict]:  # pylint: disable=unused-argument
-    return 201, {"release": {"ecosystem": event["ecosystem"], "package": event["package"],
-                             "version": event["version"], "day": event["day"]}}
+    release = {"ecosystem": event["ecosystem"], "package": event["package"],
+               "version": event["version"], "day": event["day"]}
+    if "requires" in event:  # a stage-2 release answered without it; a retry repeats that
+        release["requires"] = event["requires"]
+    return 201, {"release": release}
 
 
 def decide_yank(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
@@ -294,7 +309,7 @@ ROUTES = (
     Route("POST", "/releases", _roles("feed"),
           parse=parse_release, decide=decide_release),
     Route("POST", "/yanks", _roles("feed"),
-          parse=parse_release, decide=decide_yank),
+          parse=parse_yank, decide=decide_yank),
     Route("POST", "/freezes", _roles("ops", "team"),
           parse=parse_freeze, decide=decide_freeze),
     Route("POST", "/advisories", _roles("feed"),

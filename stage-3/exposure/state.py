@@ -12,7 +12,8 @@ from types import MappingProxyType
 from . import validate as v
 from .errors import invalid
 from .jsontext import encode
-from .model import Advisory, Deployment, Exposure, Package, PlanInput, Range, Upgrade
+from .model import (Advisory, Deployment, Exposure, Package, PlanInput, Range, Requirement,
+                    Upgrade)
 from .planner import Memo
 from .risk import RiskLedger
 from .versions import VersionKey, key
@@ -49,6 +50,12 @@ class StoredResponse:
 def event_package(event: dict) -> Package:
     """An event's package; stage-1 events carry no ecosystem and are all plain."""
     return (event.get("ecosystem", "plain"), event["package"])
+
+
+def range_of(ecosystem: str, published: dict) -> Range:
+    """The Range of keys of a range as published (already validated)."""
+    return Range(*(None if published[end] is None else key(ecosystem, published[end])
+                   for end in ("introduced", "fixed")))
 
 
 def parse_reset(raw: object) -> dict:
@@ -98,6 +105,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.releases: dict[Package, dict[VersionKey, str]] = {}  # version -> text as released
         self.yanked: set[tuple[Package, VersionKey]] = set()
         self._installable: dict[Package, tuple[VersionKey, ...]] = {}  # not yanked, ascending
+        # package -> version -> its release's requirements; each package's mapping is replaced
+        # on a release, so plans can recognise what has not changed.
+        self.requirements: dict[Package, MappingProxyType] = {}
         self.advisories: dict[str, Advisory] = {}
         self.advisory_ranges: dict[str, list[dict]] = {}  # ranges as published
         self.advisories_by_package: dict[Package, list[str]] = {}
@@ -139,8 +149,13 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def _apply_release(self, event: dict) -> None:
         package = event_package(event)
-        self.releases.setdefault(package, {})[key(package[0], event["version"])] = event["version"]
+        version = key(package[0], event["version"])
+        self.releases.setdefault(package, {})[version] = event["version"]
         self._refresh_installable(package)
+        requires = tuple(Requirement((package[0], r["package"]), range_of(package[0], r["range"]))
+                         for r in event.get("requires", ()))  # stage-2 releases require nothing
+        self.requirements[package] = MappingProxyType(
+            {**self.requirements.get(package, {}), version: requires})
 
     def _apply_yank(self, event: dict) -> None:
         package = event_package(event)
@@ -176,9 +191,7 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def _apply_advisory(self, event: dict) -> None:
         package = event_package(event)
-        ranges = tuple(Range(*(None if r[name] is None else key(package[0], r[name])
-                               for name in ("introduced", "fixed")))
-                       for r in event["ranges"])
+        ranges = tuple(range_of(package[0], r) for r in event["ranges"])
         advisory = Advisory(event["advisory_id"], package, ranges, event["severity"],
                             event["likelihood"], event["day"], None)
         self.advisories[advisory.advisory_id] = advisory
@@ -326,7 +339,8 @@ class State:  # pylint: disable=too-many-instance-attributes
                            if any(start <= day <= end for start, end in spans))
         return PlanInput(day, slots, MappingProxyType(self._plan_deployments),
                          MappingProxyType(self._installable), MappingProxyType(self.advisories),
-                         MappingProxyType(self._plan_exposures), frozen)
+                         MappingProxyType(self._plan_exposures), frozen,
+                         MappingProxyType(self.requirements))
 
     def deployment_view(self, deployment_id: str) -> dict:
         record = self.deployments[deployment_id]

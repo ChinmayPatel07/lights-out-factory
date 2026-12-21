@@ -6,6 +6,7 @@ only within one package's ecosystem.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from .versions import VersionKey
 
@@ -21,6 +22,13 @@ class Range:
         if self.introduced is not None and version < self.introduced:
             return False
         return self.fixed is None or version < self.fixed
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """A release's requirement: another package of its ecosystem, inside a range (stage 3)."""
+    package: Package
+    range: Range
 
 
 @dataclass(frozen=True)
@@ -62,6 +70,10 @@ class PlanInput:  # pylint: disable=too-many-instance-attributes
     advisories: Mapping[str, Advisory]
     exposures: Mapping[str, Sequence[Exposure]]  # per deployment; absent when it has none
     frozen: frozenset[str]  # deployments frozen on `day`: no upgrade for them
+    # package -> released version (yanked too, D-20) -> what it requires; () for nothing. A
+    # package's mapping is replaced, not changed, when the package gets a release.
+    requirements: Mapping[Package, Mapping[VersionKey, tuple[Requirement, ...]]] = \
+        MappingProxyType({})
 
 
 @dataclass(frozen=True)

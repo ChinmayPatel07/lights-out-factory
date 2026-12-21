@@ -112,8 +112,8 @@ def windows(value: object, where: str) -> list[int]:
     return parsed
 
 
-def ranges(eco: str) -> Validator:
-    """An advisory's ranges in `eco`, each as (published text dict, Range of keys)."""
+def version_range(eco: str) -> Validator:
+    """A range of versions in `eco` (§3) as (published text dict, Range of keys)."""
     def check_range(value: object, where: str) -> tuple[dict, Range]:
         fields = obj(value, where, {"introduced": optional_version_text,
                                     "fixed": optional_version_text})
@@ -122,7 +122,31 @@ def ranges(eco: str) -> Validator:
         if bounds[0] is not None and bounds[1] is not None and not bounds[0] < bounds[1]:
             raise invalid(f"{where}.introduced must be older than fixed")
         return fields, Range(bounds[0], bounds[1])
-    return items(check_range, 1, 10)
+    return check_range
+
+
+def ranges(eco: str) -> Validator:
+    """An advisory's ranges in `eco`, each as (published text dict, Range of keys)."""
+    return items(version_range(eco), 1, 10)
+
+
+def requirements(eco: str, own: str) -> Validator:
+    """A release's `requires` (stage 3, D-17): up to 10 other packages of its ecosystem, each
+    once, as [(name, published range dict, Range)]."""
+    def requirement(value: object, where: str) -> tuple[str, dict, Range]:
+        fields = obj(value, where, {"package": package, "range": version_range(eco)})
+        published, parsed = fields["range"]
+        return fields["package"], published, parsed
+
+    def check(value: object, where: str) -> list[tuple[str, dict, Range]]:
+        parsed = items(requirement, 0, 10)(value, where)
+        names = [name for name, _, _ in parsed]
+        if own in names:
+            raise invalid(f"{where} must not name the release's own package")
+        if len(set(names)) != len(names):
+            raise invalid(f"{where} must name each package at most once")
+        return parsed
+    return check
 
 
 def running_packages(value: object, where: str) -> dict[Package, tuple[str, VersionKey]]:
