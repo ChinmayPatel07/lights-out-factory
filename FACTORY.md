@@ -80,12 +80,20 @@ TODO: filled from the rejections table in `docs/xray.html`.
 | Rejections / acceptances | TODO |
 | Commits by seat | TODO |
 
+### Interruptions in the submitted run
+
+| Time (ET) | What happened | What the human did |
+|---|---|---|
+| 10:38 PM | All five seats stopped with the Claude Pro plan's 5-hour usage limit error, just after the builder handed stage 1 to the lead | Nothing until the limit reset at 10:50 PM |
+| 11:02 PM | The seats sat idle after the reset, waiting for a new message | Stopped and started the lead with Band's participant control (the two "System" lines in `room.json`). No message, instruction or hint was sent; the lead resumed from the room history on its own |
+
 ## What we tried or ruled out
 
 | Tried or considered | What happened | Change |
 |---|---|---|
 | All seats on Opus (considered) | Five Opus seats would likely exhaust a Pro plan's 5-hour usage window early in an overnight run | Opus on the builder only; Sonnet elsewhere |
 | Letting seats find the check tool themselves | Seats saw the system Python, too old for the event's checker | The dispatch names the checker's interpreter path; the mandates stay generic |
+| Pro plan's 5-hour usage limit during the submitted run | All seats paused with an error at 10:38 PM and did not resume by themselves after the reset | The lead was stopped and started with Band's control, with no message sent; see the interruptions table above |
 | A run on a laptop allowed to sleep | Work paused while the lid was closed | Mains power, lid open, `caffeinate` for the length of the run |
 | Three seats, as in the sample mandates (considered) | No seat would own decision quality or the user interface | Five seats, each owning part of the result |
 
