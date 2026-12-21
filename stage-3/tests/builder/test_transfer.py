@@ -5,6 +5,7 @@ again in the stored answer, and the export listed the whole journal as escaped J
 """
 import base64
 import json
+import subprocess
 import sys
 import zlib
 from pathlib import Path
@@ -146,3 +147,70 @@ def test_exports_between_writes_match_a_fresh_export(tmp_path):
     later = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
     assert later != first
     assert later == Service(str(path)).handle(Request("GET", "/_test/export", "", {}, b"")).body
+
+
+STAGE_2 = Path(__file__).resolve().parents[3] / "stage-2"
+_STAGE_2_QUARTER = """
+import json, sys
+from exposure.service import Request, Service
+service = Service(sys.argv[1])
+def go(method, path, body, token="feed-tok", key="k"):
+    answer = service.handle(Request(method, path, "", {"authorization": "Bearer " + token,
+                            "idempotency-key": key}, json.dumps(body).encode()))
+    return answer.status, answer.body.decode()
+service.handle(Request("POST", "/_test/reset", "", {}, json.dumps({
+    "teams": [], "deployments": [{"deployment_id": "d1", "team_id": "t", "criticality": 2,
+    "windows": [0]}], "teams": [{"team_id": "t", "token": "team-tok"}], "feed_token": "feed-tok",
+    "scanner_token": "scan-tok", "ops_token": "ops-tok"}).encode()))
+answers = [go("POST", "/releases", {"ecosystem": "wren", "package": "lib", "version": "1.0.0",
+                                     "day": 2}, key="r1"),
+           go("POST", "/advisories", {"advisory_id": "A1", "ecosystem": "wren", "package": "lib",
+              "ranges": [{"introduced": None, "fixed": None}], "severity": 90, "likelihood": 9,
+              "day": 4}, key="a1"),
+           go("POST", "/deployments/d1/scans", {"day": 9, "packages": [{"ecosystem": "wren",
+              "package": "lib", "version": "1.0.0"}]}, token="scan-tok", key="s1")]
+export = service.handle(Request("GET", "/_test/export", "", {}, b"")).body.decode()
+print(json.dumps({"answers": answers, "export": export}))
+"""
+
+
+def stage_2_quarter(tmp_path):
+    """A small quarter run by the stage-2 service: its answers and its export document."""
+    out = subprocess.run([sys.executable, "-c", _STAGE_2_QUARTER, str(tmp_path / "s2.jsonl")],
+                         cwd=STAGE_2, capture_output=True, text=True, check=True)
+    result = json.loads(out.stdout)
+    return result["answers"], result["export"].encode()
+
+
+def get(service, path, query=""):
+    answer = service.handle(Request("GET", path, query, {"authorization": "Bearer ops-tok"}, b""))
+    return answer.status, json.loads(answer.body)
+
+
+def test_a_stage_2_export_imports_with_exact_retries_and_a_history_floor(tmp_path):
+    answers, document = stage_2_quarter(tmp_path)
+    service = Service(str(tmp_path / "s3.jsonl"))
+    assert service.handle(Request("POST", "/_test/import", "", {}, document)).status == 204
+    retries = [post(service, caller, path, body, key) for caller, path, body, key in [
+        ("feed", "/releases", {"ecosystem": "wren", "package": "lib", "version": "1.0.0",
+                               "day": 2}, "r1"),
+        ("feed", "/advisories", {"advisory_id": "A1", "ecosystem": "wren", "package": "lib",
+                                 "ranges": [{"introduced": None, "fixed": None}], "severity": 90,
+                                 "likelihood": 9, "day": 4}, "a1"),
+        ("scanner", "/deployments/d1/scans", {"day": 9, "packages": [
+            {"ecosystem": "wren", "package": "lib", "version": "1.0.0"}]}, "s1")]]
+    assert [[r.status, r.body.decode()] for r in retries] == answers
+    assert "requires" not in json.loads(answers[0][1])["release"]
+    assert get(service, "/summary", "as_of=8")[0] == 422
+    assert get(service, "/summary", "as_of=9")[1]["open_exposures"] == 1
+    assert get(service, "/exposures", "as_of=9")[1]["exposures"][0]["via"] == ["lib"]
+    # A stage-3 export of it keeps the floor; a reset clears it.
+    again = Service(str(tmp_path / "again.jsonl"))
+    exported = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
+    assert json.loads(exported)["format"] == "exposure-export/3"
+    assert again.handle(Request("POST", "/_test/import", "", {}, exported)).status == 204
+    assert get(again, "/summary", "as_of=8")[0] == 422
+    assert get(Service(str(tmp_path / "again.jsonl")), "/summary", "as_of=8")[0] == 422
+    reset(again)
+    post(again, "feed", "/releases", {"package": "x", "version": "1.0.0", "day": 9}, "x")
+    assert get(again, "/summary", "as_of=0")[0] == 200

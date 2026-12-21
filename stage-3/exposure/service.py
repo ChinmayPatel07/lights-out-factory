@@ -60,6 +60,9 @@ def replay(lines: list[str]) -> State | None:
     state = State(parse_reset(json.loads(lines[0])["reset"]))
     for line in lines[1:]:
         record = json.loads(line)
+        if "floor" in record:  # where an imported earlier stage's quarter ended (D-19)
+            state.history_floor = record["floor"]
+            continue
         caller, key, path, body, status, response = record["i"]
         if record["e"] is not None:
             state.apply(record["e"])
@@ -184,10 +187,13 @@ class Service:
         return Response(204)
 
     def _import(self, request: Request) -> Response:
-        lines = transfer.import_lines(parse_json(request.body))
+        lines, earlier_stage = transfer.import_lines(parse_json(request.body))
         try:
             state = replay(lines)
         except (ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise invalid("the export document cannot be restored") from exc
+        if earlier_stage and state is not None:  # it kept no history: nothing before its end
+            state.history_floor = state.highest_day
+            lines = lines + [encode({"floor": state.highest_day})]
         self._start_over(lines, state)
         return Response(204)
