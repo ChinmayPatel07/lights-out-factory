@@ -37,7 +37,7 @@ def t(page, name):
 
 
 def populate(api, day=0, many=True):
-    api.reset()
+    api.reset(deployments=[(f"d{i}", f"t{1 + i % 2}", 3, list(range(7))) for i in (1, 2, 3)])
     for package, versions in (("wren/libz", ["1.0.0", "1.1.0"]), ("heron/libz", ["2.0", "2.1"]),
                               ("plain/libz", ["1.0.0"]), ("crane/libq", ["1.0-1", "1.0-2"])):
         for v in versions:
@@ -122,7 +122,7 @@ def test_open_filter_refresh(page, api):
         shows(page, api, ecosystem)
     t(page, "exposures-ecosystem").select_option("heron")
     shows(page, api, "heron")
-    api.scan("d3", {"heron/libz": "2.0"}, 50)
+    assert api.scan("d3", {"heron/libz": "2.0"}, 50).status == 200
     api.release("later", "1.0.0", 200)
     t(page, "dashboard-token").fill("typed-but-not-opened")  # D-15: the opened token is kept
     t(page, "dashboard-refresh").click()
@@ -133,7 +133,7 @@ def test_open_filter_refresh(page, api):
 def test_large_numbers_stay_exact(page, api):
     populate(api, many=False)
     day = 10 ** 30 + 7
-    api.scan("d3", {"wren/libz": "1.0.0"}, day)
+    assert api.scan("d3", {"wren/libz": "1.0.0"}, day).status == 200
     open_with(page)
     shows(page, api)
     expect(t(page, "summary-day")).to_have_text(str(day))
