@@ -167,7 +167,7 @@ def respond_deployment(state: State, event: dict) -> tuple[int, dict]:
 
 
 def read_deployment(state: State, caller: str, params: dict, query: dict) -> dict:  # pylint: disable=unused-argument
-    return {"deployment": state.deployment_view(params["id"])}
+    return {"deployment": state.deployment_view(params["id"], _as_of(state, query.get("as_of")))}
 
 
 # ---- tokens (§5) --------------------------------------------------------------------------------
@@ -257,14 +257,15 @@ def read_exposures(state: State, caller: str, params: dict, query: dict) -> dict
     ecosystem = query.get("ecosystem")
     if ecosystem is not None:
         v.ecosystem(ecosystem, "ecosystem")
+    as_of = _as_of(state, query.get("as_of"))
     if deployment_id is not None:
         deployment_ids = [deployment_id]
     elif role_of(caller) == "team":
         deployment_ids = state.team_deployments[caller.split(":", 1)[1]]
     else:
         deployment_ids = state.deployment_order
-    keys, more = state.exposure_page(deployment_ids, ecosystem, after, limit)
-    return {"exposures": [state.exposure_view(k) for k in keys], "has_more": more}
+    exposures, more = state.exposure_page(deployment_ids, ecosystem, after, limit, as_of)
+    return {"exposures": exposures, "has_more": more}
 
 
 def _limit(raw: str | None) -> int:
@@ -284,8 +285,20 @@ def _after(raw: str | None) -> tuple[str, str] | None:
     return parts[0], parts[1]
 
 
+def _as_of(state: State, raw: str | None) -> int | None:
+    """An `as_of` day (stage 3, D-18): ASCII digits naming a day from the history floor (D-19)
+    to the highest accepted day."""
+    if raw is None:
+        return None
+    digits = raw.lstrip("0") or "0"
+    if not (raw.isascii() and raw.isdigit() and len(digits) <= 18) \
+            or not state.history_floor <= int(digits) <= state.highest_day:
+        raise invalid(f"as_of must be a day from {state.history_floor} to {state.highest_day}")
+    return int(digits)
+
+
 def read_summary(state: State, caller: str, params: dict, query: dict) -> dict:  # pylint: disable=unused-argument
-    return state.summary_view()
+    return state.summary_view(_as_of(state, query.get("as_of")))
 
 
 # ---- the route table ----------------------------------------------------------------------------

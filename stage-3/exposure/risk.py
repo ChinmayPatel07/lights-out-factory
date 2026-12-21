@@ -19,6 +19,11 @@ class RiskLedger:
         if bucket[0] == 0:
             del self._buckets[fix_by]
 
+    def copy(self) -> "RiskLedger":
+        twin = RiskLedger()
+        twin._buckets = {fix_by: list(bucket) for fix_by, bucket in self._buckets.items()}
+        return twin
+
     def summary(self, day: int) -> dict:
         open_count = overdue = exploited = risk = 0
         for fix_by, (count, flagged, base) in self._buckets.items():

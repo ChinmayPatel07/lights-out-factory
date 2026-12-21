@@ -11,12 +11,14 @@ from types import MappingProxyType
 
 from . import validate as v
 from .errors import invalid
+from .history import History
 from .jsontext import encode
 from .model import (Advisory, Deployment, Exposure, Package, PlanInput, Range, Requirement,
                     Upgrade)
 from .planner import Memo
 from .risk import RiskLedger
 from .versions import VersionKey, key
+from .via import via_of
 
 FIX_DAYS = ((90, 7), (70, 30), (40, 90), (0, 180))  # severity floor, days to fix (§9)
 
@@ -130,6 +132,13 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._plan_exposures: dict[str, tuple[Exposure, ...]] = {}
         self._stale_plan_exposures: set[str] = set()
         self.plan_memo = Memo()
+        self._via: dict[str, dict[Package, tuple[str, ...]]] = {}  # deployment -> package -> via
+        self._open_counts: dict[tuple[str, str | None], int] = {}  # (deployment, ecosystem|None)
+        self.history = History()
+        self.history_floor = 0  # the lowest `as_of`: an imported old document's highest day
+        self._day = 0  # the day of the event being applied
+        for deployment_id in self.deployments:
+            self._record_deployment(deployment_id)
 
     # ---- tokens ---------------------------------------------------------------------------
 
@@ -144,6 +153,9 @@ class State:  # pylint: disable=too-many-instance-attributes
     # ---- events ---------------------------------------------------------------------------
 
     def apply(self, event: dict) -> None:
+        if event["day"] > self.highest_day:  # the highest day so far has ended
+            self.history.close_day(self.highest_day, self._risk)
+        self._day = event["day"]
         getattr(self, "_apply_" + event["t"])(event)
         self.highest_day = max(self.highest_day, event["day"])
 
@@ -156,6 +168,11 @@ class State:  # pylint: disable=too-many-instance-attributes
                          for r in event.get("requires", ()))  # stage-2 releases require nothing
         self.requirements[package] = MappingProxyType(
             {**self.requirements.get(package, {}), version: requires})
+        if requires:  # deployments running this version may gain requirement edges
+            for deployment_id in self.running.get(package, ()):
+                if self.deployments[deployment_id].packages[package][1] == version:
+                    self._refresh_via(deployment_id)
+                    self._record_open_exposures(deployment_id)
 
     def _apply_yank(self, event: dict) -> None:
         package = event_package(event)
@@ -223,10 +240,13 @@ class State:  # pylint: disable=too-many-instance-attributes
             self.running[package].discard(deployment_id)
         for package in record.packages.keys() - before.keys():
             self.running.setdefault(package, set()).add(deployment_id)
+        self._refresh_via(deployment_id)
         for package in before.keys() | record.packages.keys():
             for advisory_id in self.advisories_by_package.get(package, ()):
                 self._reconsider(deployment_id, self.advisories[advisory_id], event["day"])
+        self._record_open_exposures(deployment_id)  # versions and via may have changed
         self._refresh_plan_deployment(deployment_id)
+        self._record_deployment(deployment_id)
 
     def _apply_change(self, event: dict) -> None:
         deployment_id = event["deployment_id"]
@@ -240,6 +260,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             record.windows = list(event["windows"])
         self._count(exposures, 1)
         self._refresh_plan_deployment(deployment_id)
+        self._record_deployment(deployment_id)
 
     def _apply_token(self, event: dict) -> None:
         self._grant(event["caller"], event["token"])
@@ -266,10 +287,15 @@ class State:  # pylint: disable=too-many-instance-attributes
             self._open_by_deployment.setdefault(deployment_id, set()).add(advisory.advisory_id)
             self._open_by_advisory.setdefault(advisory.advisory_id, set()).add(deployment_id)
             self._count([exposure], 1)
+            self.history.note_exposure(deployment_id, advisory.advisory_id, advisory.package[0])
+            self._record_exposure(key)
+            self._record_open_count(deployment_id, advisory.package[0], 1)
         elif not holds and key in self.exposures:
             self._count([self.exposures.pop(key)], -1)
             self._open_by_deployment[deployment_id].discard(advisory.advisory_id)
             self._open_by_advisory[advisory.advisory_id].discard(deployment_id)
+            self.history.record(key, self._day, None)
+            self._record_open_count(deployment_id, advisory.package[0], -1)
         else:
             return
         for ecosystem in (None, advisory.package[0]):
@@ -285,6 +311,39 @@ class State:  # pylint: disable=too-many-instance-attributes
                     * (10 if exploited else 1))
             self._risk.add(exposure.fix_by, base, exploited, sign)
 
+    # ---- history and via -----------------------------------------------------------------
+
+    def _refresh_via(self, deployment_id: str) -> None:
+        packages = self.deployments[deployment_id].packages
+        self._via[deployment_id] = via_of({p: running[1] for p, running in packages.items()},
+                                          self.requirements)
+
+    def _exposure_state(self, key: tuple[str, str]) -> tuple:
+        """What an open exposure shows that can change while it stays open, with its days."""
+        exposure = self.exposures[key]
+        package = self.advisories[exposure.advisory_id].package
+        return (self.deployments[exposure.deployment_id].packages[package][0],
+                self._via[exposure.deployment_id][package], exposure.opened_day, exposure.fix_by)
+
+    def _record_exposure(self, key: tuple[str, str]) -> None:
+        self.history.record(key, self._day, self._exposure_state(key))
+
+    def _record_open_exposures(self, deployment_id: str) -> None:
+        for advisory_id in self._open_by_deployment.get(deployment_id, ()):
+            self._record_exposure((deployment_id, advisory_id))
+
+    def _record_open_count(self, deployment_id: str, ecosystem: str, change: int) -> None:
+        for scope in ((deployment_id, None), (deployment_id, ecosystem)):
+            count = self._open_counts.get(scope, 0) + change
+            self._open_counts[scope] = count
+            self.history.record(("open",) + scope, self._day, count)
+
+    def _record_deployment(self, deployment_id: str) -> None:
+        record = self.deployments[deployment_id]
+        self.history.record(("deployment", deployment_id), self._day,
+                            (record.criticality, tuple(record.windows), record.packages,
+                             record.last_scan_day))
+
     def _refresh_plan_deployment(self, deployment_id: str) -> None:
         record = self.deployments[deployment_id]
         self._plan_deployments[deployment_id] = Deployment(
@@ -299,10 +358,19 @@ class State:  # pylint: disable=too-many-instance-attributes
     # ---- reads ----------------------------------------------------------------------------
 
     def exposure_page(self, deployment_ids: list[str], ecosystem: str | None,
-                      after: tuple[str, str] | None,
-                      limit: int) -> tuple[list[tuple[str, str]], bool]:
-        """Up to `limit` open exposure keys of these deployments (sorted ids), only of packages
-        in `ecosystem` when given, that sort after `after`, and whether more follow."""
+                      after: tuple[str, str] | None, limit: int,
+                      as_of: int | None = None) -> tuple[list[dict], bool]:
+        """Up to `limit` open exposures of these deployments (sorted ids), only of packages in
+        `ecosystem` when given, that sort after `after`, and whether more follow; as they stood
+        at the end of day `as_of` when given."""
+        if as_of is not None and as_of < self.highest_day:
+            return self._past_exposure_page(deployment_ids, ecosystem, after, limit, as_of)
+        keys, more = self._exposure_keys_page(deployment_ids, ecosystem, after, limit)
+        return [self.exposure_view(key) for key in keys], more
+
+    def _exposure_keys_page(self, deployment_ids: list[str], ecosystem: str | None,
+                            after: tuple[str, str] | None,
+                            limit: int) -> tuple[list[tuple[str, str]], bool]:
         start = 0 if after is None else bisect.bisect_left(deployment_ids, after[0])
         page: list[tuple[str, str]] = []
         for deployment_id in deployment_ids[start:]:
@@ -313,6 +381,39 @@ class State:  # pylint: disable=too-many-instance-attributes
             if len(page) > limit:
                 return page[:limit], True
         return page, False
+
+    def _past_exposure_page(self, deployment_ids: list[str], ecosystem: str | None,
+                            after: tuple[str, str] | None, limit: int,
+                            day: int) -> tuple[list[dict], bool]:
+        """As `exposure_page`, from the history: only deployments with an exposure open at the
+        end of `day` are looked into, and only at advisories they were ever exposed to."""
+        start = 0 if after is None else bisect.bisect_left(deployment_ids, after[0])
+        page: list[dict] = []
+        for deployment_id in deployment_ids[start:]:
+            if not self.history.at(("open", deployment_id, ecosystem), day, 0):
+                continue
+            advisory_ids = self.history.ever_exposed(deployment_id, ecosystem)
+            if after is not None and deployment_id == after[0]:
+                advisory_ids = advisory_ids[bisect.bisect_right(advisory_ids, after[1]):]
+            for advisory_id in advisory_ids:
+                then = self.history.at((deployment_id, advisory_id), day)
+                if then is None:
+                    continue
+                if len(page) == limit:
+                    return page, True
+                page.append(self._past_exposure_view(deployment_id, advisory_id, then, day))
+        return page, False
+
+    def _past_exposure_view(self, deployment_id: str, advisory_id: str, then: tuple,
+                            day: int) -> dict:
+        version_text, via, opened_day, fix_by_day = then
+        advisory = self.advisories[advisory_id]
+        return {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                "ecosystem": advisory.package[0], "package": advisory.package[1],
+                "version": version_text, "via": list(via),
+                "opened_day": opened_day, "fix_by": fix_by_day,
+                "exploited": advisory.exploited_day is not None and advisory.exploited_day <= day,
+                "overdue": day > fix_by_day}
 
     def _deployment_exposure_keys(self, deployment_id: str,
                                   ecosystem: str | None) -> list[tuple[str, str]]:
@@ -342,13 +443,17 @@ class State:  # pylint: disable=too-many-instance-attributes
                          MappingProxyType(self._plan_exposures), frozen,
                          MappingProxyType(self.requirements))
 
-    def deployment_view(self, deployment_id: str) -> dict:
+    def deployment_view(self, deployment_id: str, as_of: int | None = None) -> dict:
+        """A deployment now, or as it stood at the end of day `as_of`."""
         record = self.deployments[deployment_id]
+        criticality, windows, packages, last_scan_day = (
+            (record.criticality, record.windows, record.packages, record.last_scan_day)
+            if as_of is None else self.history.at(("deployment", deployment_id), as_of))
         return {"deployment_id": deployment_id, "team_id": record.team_id,
-                "criticality": record.criticality, "windows": list(record.windows),
-                "packages": [{"ecosystem": p[0], "package": p[1], "version": record.packages[p][0]}
-                             for p in sorted(record.packages)],
-                "last_scan_day": record.last_scan_day}
+                "criticality": criticality, "windows": list(windows),
+                "packages": [{"ecosystem": p[0], "package": p[1], "version": packages[p][0]}
+                             for p in sorted(packages)],
+                "last_scan_day": last_scan_day}
 
     def advisory_view(self, advisory_id: str) -> dict:
         advisory = self.advisories[advisory_id]
@@ -365,10 +470,14 @@ class State:  # pylint: disable=too-many-instance-attributes
         return {"deployment_id": exposure.deployment_id, "advisory_id": exposure.advisory_id,
                 "ecosystem": advisory.package[0], "package": advisory.package[1],
                 "version": version_text,
+                "via": list(self._via[exposure.deployment_id][advisory.package]),
                 "opened_day": exposure.opened_day, "fix_by": exposure.fix_by,
                 "exploited": advisory.exploited_day is not None,
                 "overdue": self.highest_day > exposure.fix_by}
 
-    def summary_view(self) -> dict:
-        return self._risk.summary(self.highest_day)
+    def summary_view(self, as_of: int | None = None) -> dict:
+        """The summary now, or as it stood at the end of day `as_of`."""
+        if as_of is None or as_of >= self.highest_day:
+            return self._risk.summary(self.highest_day)
+        return self.history.ledger_at(as_of).summary(as_of)
 
