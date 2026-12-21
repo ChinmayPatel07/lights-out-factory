@@ -86,6 +86,10 @@ TODO: filled from the rejections table in `docs/xray.html`.
 |---|---|---|
 | 10:38 PM | All five seats stopped with the Claude Pro plan's 5-hour usage limit error, just after the builder handed stage 1 to the lead | Nothing until the limit reset at 10:50 PM |
 | 11:02 PM | The seats sat idle after the reset, waiting for a new message | Stopped and started the lead with Band's participant control (the two "System" lines in `room.json`). No message, instruction or hint was sent; the lead resumed from the room history on its own |
+| 11:49 PM | The limit stopped the seats again, partway through stage 2 | Nothing until the reset at 3:50 AM |
+| 3:50 AM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
+| 4:18 AM | The limit stopped the seats again, after the verifier rejected the first stage-2 revision | Nothing until the reset at 8:50 AM |
+| 8:50 AM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
 
 ## What we tried or ruled out
 
