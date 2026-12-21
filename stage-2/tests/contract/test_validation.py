@@ -62,7 +62,8 @@ def test_release_edges_accepted():
     for version in ("0.0.0", "999999999.999999999.999999999", "10.0.1"):
         ok(release(version), 201)
     echo = ok(release("1.0.0", package="a" * 64, day=2), 201).json()
-    assert echo == {"release": {"package": "a" * 64, "version": "1.0.0", "day": 2}}
+    assert echo == {"release": {"ecosystem": "plain", "package": "a" * 64,
+                                "version": "1.0.0", "day": 2}}
     refused(release("0.0.0", day=2), 409, "already_released")
 
 
@@ -92,7 +93,7 @@ def test_advisory_accepted_shape_and_flag():
     body = {**ADVISORY, "advisory_id": "A.b:c_d-1", "package": "unreleased", "severity": 0,
             "likelihood": 1000, "ranges": [{"introduced": None, "fixed": None}] * 10, "day": 3}
     want = {k: v for k, v in body.items() if k != "day"}
-    want.update(published_day=3, exploited_day=None)
+    want.update(ecosystem="plain", published_day=3, exploited_day=None)
     assert ok(post("/advisories", FEED, body), 201).json() == {"advisory": want}
     refused(post("/advisories", FEED, body), 409, "already_exists")
     path = f"/advisories/{body['advisory_id']}"
@@ -133,7 +134,8 @@ def test_scan_unknown_release_changes_nothing():
     got = ok(get("/deployments/d1", T1), 200).json()
     assert got == {"deployment": {
         "deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3],
-        "packages": [{"package": "libz", "version": "1.0.0"}], "last_scan_day": 1}}
+        "packages": [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}],
+        "last_scan_day": 1}}
     assert ok(scan("d1", {}, day=1), 200).json()["deployment"]["packages"] == []
 
 
