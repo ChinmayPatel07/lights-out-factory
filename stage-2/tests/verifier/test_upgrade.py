@@ -80,13 +80,13 @@ def test_stage_one_export_is_accepted(old, box):
     box.restart_hard()
     check_continues(new, log, exposures, summary)
     # the quarter goes on with stage 2 features, and survives another transfer
-    assert new.yank("p", "2.0.0", 12).status == 200
+    assert new.yank("p", "2.0.0", 12, token="feed-2").status == 200
     assert new.freeze("d2", 13, 14, 12).status == 201
-    assert new.release("wren/p", "1.0.0", 12, token="feed-2").status in (201, 401)
+    assert new.release("wren/p", "1.0.0", 12, token="feed-2").status == 201
     again = new.export()
     new.reset()
     assert new.importing(again).status == 204
-    assert new.yank("p", "2.0.0", 12, token="feed-2").status in (401, 409)
+    assert new.yank("p", "2.0.0", 12, token="feed-2").code == "already_yanked"
     for path, token, body, key, status, raw in log:
         r = new.post(path, body, token="feed-2" if token == FEED else token, key=key)
         assert (r.status, r.raw) == (status, raw), (path, r)
