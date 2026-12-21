@@ -15,16 +15,17 @@ FORMAT = "exposure-export/1"
 _KEY = b"exposure-stage-1-export-integrity"
 
 
-def _digest(lines: list[str]) -> str:
+def _digest(lines: list[str]) -> bytes:
+    """The keyed digest of the lines; a line that is not encodable text raises ValueError."""
     mac = hmac.new(_KEY, digestmod=hashlib.sha256)
     for line in lines:
-        mac.update(line.encode("utf-8"))
+        mac.update(line.encode("utf-8"))  # UnicodeEncodeError (a ValueError) on a lone surrogate
         mac.update(b"\n")
-    return mac.hexdigest()
+    return mac.hexdigest().encode("ascii")
 
 
 def export_document(lines: list[str]) -> bytes:
-    return json.dumps({"format": FORMAT, "lines": lines, "digest": _digest(lines)},
+    return json.dumps({"format": FORMAT, "lines": lines, "digest": _digest(lines).decode("ascii")},
                       separators=(",", ":")).encode("utf-8")
 
 
@@ -34,8 +35,14 @@ def import_lines(document: object) -> list[str]:
             or document["format"] != FORMAT:
         raise invalid("not an export document of this service")
     lines = document["lines"]
+    digest = document["digest"]
     if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines) \
-            or not isinstance(document["digest"], str) \
-            or not hmac.compare_digest(document["digest"], _digest(lines)):
+            or not isinstance(digest, str):
+        raise invalid("the export document is altered or foreign")
+    try:
+        genuine = hmac.compare_digest(digest.encode("utf-8"), _digest(lines))
+    except ValueError:
+        genuine = False
+    if not genuine:
         raise invalid("the export document is altered or foreign")
     return lines

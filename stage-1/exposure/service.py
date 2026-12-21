@@ -6,6 +6,7 @@ the journal on disk before anyone can observe it.
 
 import json
 import threading
+import traceback
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote
 
@@ -42,9 +43,12 @@ def parse_json(body: bytes) -> object:
     def refuse_constant(name: str) -> None:
         raise ValueError(name)
     try:
-        return json.loads(body.decode("utf-8"), parse_constant=refuse_constant)
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        parsed = json.loads(body.decode("utf-8"), parse_constant=refuse_constant)
+        # A string with a lone surrogate (e.g. "\ud800") is not text and could not be stored.
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError) as exc:  # UnicodeError is a ValueError
         raise invalid("the body is not valid JSON") from exc
+    return parsed
 
 
 def replay(lines: list[str]) -> State | None:
@@ -74,6 +78,10 @@ class Service:
                 return self._route(request)
         except ApiError as error:
             return error_response(error)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Never drop a connection or answer without the error shape (§4).
+            traceback.print_exc()
+            return error_response(ApiError(500, "internal", "the request could not be handled"))
 
     # ---- routing --------------------------------------------------------------------------
 

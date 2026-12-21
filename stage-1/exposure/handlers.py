@@ -5,6 +5,7 @@ state and returns the event to apply (or raises a refusal), and `respond` builds
 state after the event is applied. Reads have a single `read` step.
 """
 
+import bisect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -192,13 +193,16 @@ def read_exposures(state: State, caller: str, params: dict, query: dict) -> dict
         raise not_found(f"no deployment {deployment_id!r}")
     limit = _limit(query.get("limit"))
     after = _after(query.get("after"))
-    keys = state.exposure_keys()
     if deployment_id is not None:
-        keys = [k for k in keys if k[0] == deployment_id]
+        keys = state.deployment_exposure_keys(deployment_id)
     elif role_of(caller) == "team":
-        keys = [k for k in keys if visible_deployment(state, caller, k[0])]
-    if after is not None:
-        keys = [k for k in keys if k > after]
+        team_id = caller.split(":", 1)[1]
+        keys = [key for d in sorted(state.deployments) if state.deployments[d].team_id == team_id
+                for key in state.deployment_exposure_keys(d)]
+    else:
+        keys = state.exposure_keys()
+    start = 0 if after is None else bisect.bisect_right(keys, after)
+    keys = keys[start:start + limit + 1]
     return {"exposures": [state.exposure_view(k) for k in keys[:limit]],
             "has_more": len(keys) > limit}
 
@@ -206,7 +210,7 @@ def read_exposures(state: State, caller: str, params: dict, query: dict) -> dict
 def _limit(raw: str | None) -> int:
     if raw is None:
         return 100
-    if not (raw.isascii() and raw.isdigit()) or not 1 <= int(raw) <= 500:
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 3) or not 1 <= int(raw) <= 500:
         raise invalid("limit must be an integer from 1 to 500")
     return int(raw)
 

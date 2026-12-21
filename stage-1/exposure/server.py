@@ -23,6 +23,7 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # small replies must not wait for the peer's delayed ACK
     server: Server
 
     def do_GET(self) -> None:  # pylint: disable=invalid-name
@@ -40,9 +41,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # pylint: disable=invalid-name
         self._serve()
 
+    def do_OPTIONS(self) -> None:  # pylint: disable=invalid-name
+        self._serve()
+
+    def do_HEAD(self) -> None:  # pylint: disable=invalid-name
+        self._serve()
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        """Protocol-level refusals (bad request line, unknown method) in the §4 error shape;
+        an unsupported method is an unknown route (D-9)."""
+        if code == 501:
+            code, error = 404, "not_found"
+        else:
+            error = "validation_failed" if code < 500 else "internal"
+        body = json.dumps({"error": {"code": error, "message": message or "bad request"}})
+        self.close_connection = True
+        self._send(code, body.encode("utf-8"))
+
     def _serve(self) -> None:
         length = self.headers.get("Content-Length", "0")
-        if not length.isdigit() or int(length) > MAX_BODY:
+        if not (length.isascii() and length.isdigit() and len(length) <= 12) \
+                or int(length) > MAX_BODY:
             self._send(422, b'{"error":{"code":"validation_failed",'
                             b'"message":"a body needs a valid Content-Length"}}')
             self.close_connection = True
@@ -59,9 +78,11 @@ class Handler(BaseHTTPRequestHandler):
         if status != 204:
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if status != 204:
-            self.wfile.write(body)
+        # Headers, blank line and body leave in one write (end_headers would flush early).
+        self._headers_buffer.append(b"\r\n")
+        if status != 204 and self.command != "HEAD":
+            self._headers_buffer.append(body)
+        self.flush_headers()
 
     def log_message(self, format, *args) -> None:  # pylint: disable=redefined-builtin
         """Quiet: one line per request would cost more than it tells."""

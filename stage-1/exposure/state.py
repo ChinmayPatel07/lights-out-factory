@@ -89,7 +89,11 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.advisories_by_package: dict[str, list[str]] = {}
         self.running: dict[str, set[str]] = {}  # package -> deployments running it
         self.exposures: dict[tuple[str, str], Exposure] = {}
+        self._open_by_deployment: dict[str, set[str]] = {}
         self._sorted_exposures: list[tuple[str, str]] | None = None
+        self._sorted_by_deployment: dict[str, list[tuple[str, str]]] = {}
+        self._summary: dict | None = None
+        self._planning: tuple | None = None  # what plans read; plans and tokens leave it intact
         self.plans: dict[int, dict] = {}
         self.responses: dict[tuple[str, str], StoredResponse] = {}
 
@@ -108,6 +112,9 @@ class State:  # pylint: disable=too-many-instance-attributes
     def apply(self, event: dict) -> None:
         getattr(self, "_apply_" + event["t"])(event)
         self.highest_day = max(self.highest_day, event["day"])
+        self._summary = None
+        if event["t"] not in ("plan", "token"):
+            self._planning = None
 
     def _apply_release(self, event: dict) -> None:
         version = parse(event["version"])
@@ -163,10 +170,16 @@ class State:  # pylint: disable=too-many-instance-attributes
         if holds and key not in self.exposures:
             self.exposures[key] = Exposure(deployment_id, advisory.advisory_id, day,
                                            fix_by(day, advisory.severity))
-            self._sorted_exposures = None
+            self._open_by_deployment.setdefault(deployment_id, set()).add(advisory.advisory_id)
+            self._exposures_changed(deployment_id)
         elif not holds and key in self.exposures:
             del self.exposures[key]
-            self._sorted_exposures = None
+            self._open_by_deployment[deployment_id].discard(advisory.advisory_id)
+            self._exposures_changed(deployment_id)
+
+    def _exposures_changed(self, deployment_id: str) -> None:
+        self._sorted_exposures = None
+        self._sorted_by_deployment.pop(deployment_id, None)
 
     # ---- retries --------------------------------------------------------------------------
 
@@ -181,6 +194,15 @@ class State:  # pylint: disable=too-many-instance-attributes
             self._sorted_exposures = sorted(self.exposures)
         return self._sorted_exposures
 
+    def deployment_exposure_keys(self, deployment_id: str) -> list[tuple[str, str]]:
+        """One deployment's open exposures, in advisory_id order."""
+        keys = self._sorted_by_deployment.get(deployment_id)
+        if keys is None:
+            advisory_ids = sorted(self._open_by_deployment.get(deployment_id, ()))
+            keys = [(deployment_id, advisory_id) for advisory_id in advisory_ids]
+            self._sorted_by_deployment[deployment_id] = keys
+        return keys
+
     def weight(self, exposure: Exposure, day: int) -> int:
         """An open exposure's weight on `day` (§11)."""
         advisory = self.advisories[exposure.advisory_id]
@@ -189,6 +211,12 @@ class State:  # pylint: disable=too-many-instance-attributes
                 * (10 if exploited else 1) * (5 if day > exposure.fix_by else 1))
 
     def plan_input(self, day: int, slots: int) -> PlanInput:
+        if self._planning is None:
+            self._planning = self._planning_view()
+        return PlanInput(day, slots, *self._planning)
+
+    def _planning_view(self) -> tuple:
+        """Immutable copies of what a plan reads: deployments, releases, advisories, exposures."""
         deployments = {
             deployment_id: Deployment(deployment_id, record.criticality,
                                       frozenset(record.windows),
@@ -196,8 +224,8 @@ class State:  # pylint: disable=too-many-instance-attributes
             for deployment_id, record in self.deployments.items()}
         releases = {package: tuple(found) for package, found in self.releases.items()}
         exposures = tuple(self.exposures[key] for key in self.exposure_keys())
-        return PlanInput(day, slots, MappingProxyType(deployments), MappingProxyType(releases),
-                         MappingProxyType(dict(self.advisories)), exposures)
+        return (MappingProxyType(deployments), MappingProxyType(releases),
+                MappingProxyType(dict(self.advisories)), exposures)
 
     def deployment_view(self, deployment_id: str) -> dict:
         record = self.deployments[deployment_id]
@@ -226,6 +254,12 @@ class State:  # pylint: disable=too-many-instance-attributes
                 "overdue": self.highest_day > exposure.fix_by}
 
     def summary_view(self) -> dict:
+        """The summary at the highest accepted day, computed once per change of state."""
+        if self._summary is None:
+            self._summary = self._summarise()
+        return self._summary
+
+    def _summarise(self) -> dict:
         day = self.highest_day
         exposures = list(self.exposures.values())
         return {"day": day, "open_exposures": len(exposures),
