@@ -29,6 +29,7 @@ PORT=8080 DATA_DIR=./data python -m exposure.server
 - `exposure/service.py` — request pipeline: check order (§4), retries (§12), journal.
 - `exposure/handlers.py` — each endpoint's validation, decision and response; the route table.
 - `exposure/state.py` — state, events and exposure lifecycle; read views.
+- `exposure/risk.py` — running totals by fix-by day behind `GET /summary`.
 - `exposure/validate.py`, `versions.py` — body validators, versions and ranges.
 - `exposure/journal.py` — durable journal. `transfer.py` — signed export/import (§13).
 - `exposure/model.py`, `planner.py` — the planner's interface and the planner.
