@@ -183,3 +183,62 @@ def test_reserialised_document_is_still_accepted(api):
         r = api.call("POST", "/_test/import", raw=raw.encode())
         assert r.status == 204, r
         assert view(api) == seen
+
+
+def test_export_of_a_never_reset_service_imports(image):
+    """§13: only a document the service did not produce is refused."""
+    box = Container(image)
+    try:
+        r = box.api.importing(box.api.export())
+        assert r.status == 204, r
+    finally:
+        box.remove()
+
+
+def test_every_kind_of_answer_replays_byte_for_byte(box):
+    """§12, §13: retries answer the same bytes after a kill and after an export and import."""
+    api = box.api
+    api.reset()
+    sent = []
+
+    def post(path, body, token, key, status):
+        r = api.post(path, body, token=token, key=key)
+        assert r.status == status, (path, body, r)
+        sent.append((path, body, token, key, status, r.raw))
+
+    for n, (eco, version) in enumerate((("plain", "1.0.0"), ("plain", "1.1.0"),
+                                        ("wren", "1.0.0-rc.1"), ("wren", "1.0.0"))):
+        post("/releases", {"ecosystem": eco, "package": "p", "version": version, "day": 0},
+             FEED, f"r{n}", 201)
+    post("/advisories", {"ecosystem": "wren", "advisory_id": "A1", "package": "p",
+                         "ranges": [{"introduced": None, "fixed": "1.0.0"}],
+                         "severity": 95, "likelihood": 10, "day": 0}, FEED, "a1", 201)
+    post("/deployments/d1/scans",
+         {"day": 1, "packages": [{"ecosystem": "wren", "package": "p", "version": "1.0.0-rc.1"},
+                                 {"package": "p", "version": "1.0.0"}]}, "scan-tok", "s1", 200)
+    post("/advisories/A1/exploited", {"day": 2}, FEED, "e1", 200)
+    post("/deployments/d1/changes", {"day": 2, "windows": [6, 3, 2], "criticality": 4},
+         OPS, "c1", 200)
+    post("/freezes", {"deployment_id": "d2", "from": 3, "until": 9, "day": 3}, "tok-t1", "f1",
+         404 if api.get("/deployments/d2", token="tok-t1").status == 404 else 201)
+    post("/freezes", {"deployment_id": "d1", "from": 9, "until": 9, "day": 3}, OPS, "f2", 201)
+    post("/plans", {"day": 3, "slots": 5}, OPS, "p1", 201)
+    post("/yanks", {"ecosystem": "plain", "package": "p", "version": "1.1.0", "day": 4},
+         FEED, "y1", 200)
+    post("/yanks", {"package": "p", "version": "9.0.0", "day": 4}, FEED, "y2", 409)
+    post("/tokens", {"role": "feed", "token": "feed-2", "day": 5}, OPS, "k1", 200)
+
+    def check(when):
+        for path, body, token, key, status, raw in sent:
+            r = api.post(path, body, token="feed-2" if token == FEED else token, key=key)
+            assert (r.status, r.raw) == (status, raw), (when, path, r.raw, raw)
+
+    check("live")
+    box.restart_hard()
+    check("after a kill")
+    document = api.export()
+    api.reset()
+    assert api.importing(document).status == 204
+    check("after import")
+    box.restart_hard()
+    check("after import and a kill")
