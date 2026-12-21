@@ -90,6 +90,8 @@ TODO: filled from the rejections table in `docs/xray.html`.
 | 3:50 AM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
 | 4:18 AM | The limit stopped the seats again, after the verifier rejected the first stage-2 revision | Nothing until the reset at 8:50 AM |
 | 8:50 AM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
+| 9:45 AM | The limit stopped the seats again, after the verifier rejected stage 2 on plan time only | Nothing until the reset at 1:50 PM |
+| 1:59 PM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
 
 ## What we tried or ruled out
 

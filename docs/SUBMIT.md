@@ -1,10 +1,10 @@
 # Submission runbook
 
-Team notes for the morning of Mon Dec 21. Deadline 12:00 PM ET. Start at 10:30 AM at the latest.
+Deadline extended to Tue Dec 22, 12:00 PM ET (17:00 UTC). The organisers ask for submission at least an hour early, so start this runbook by 9:30 AM ET on Tuesday and submit by 11:00 AM.
 
 ## 1. Stop point
 
-At 10:30 AM, or earlier if the lead posts its final report, take whatever stage the seats reached.
+At 9:30 AM ET on Tuesday, or earlier if the lead posts its final report, take whatever stage the seats reached.
 Do not type in the room. Note the time and the last stage the verifier accepted.
 
 ## 2. Download the room
