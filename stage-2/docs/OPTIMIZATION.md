@@ -163,6 +163,7 @@ weight, newest of equals, ranked by that total: 47% to 51%), the 7-day lookahead
 ## Checks
 
 * world_2 checked rules 3 and 4 on every plan of every quarter above.
-* A scratch fuzzer compared the planner on random small states (29,000 at this version) with a
-  brute-force check of rules 3 and 4 and a plain reference greedy, with inputs in shuffled order,
-  and plans with a memo carried over against plans from nothing: all equal, no breaks.
+* A scratch fuzzer, at this version: 6,000 random small states against a brute-force check of
+  rules 3 and 4 and a plain reference greedy, with inputs in shuffled order; and 60,000 plans on
+  slowly changing states, memo carried over against from nothing, rules checked. All equal, no
+  breaks. The plans also match the previous version's on 690 days of the load-test states.
