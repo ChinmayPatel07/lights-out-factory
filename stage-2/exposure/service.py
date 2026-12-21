@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote
 from . import handlers, static, transfer
 from .errors import ApiError, conflict, invalid, not_found
 from .journal import Journal
+from .jsontext import encode
 from .state import State, StoredResponse, parse_reset
 
 
@@ -30,10 +31,6 @@ class Response:
     status: int
     body: bytes = b""
     content_type: str = "application/json"
-
-
-def encode(payload: dict) -> str:
-    return json.dumps(payload, separators=(",", ":"))
 
 
 def error_response(error: ApiError) -> Response:
@@ -67,7 +64,7 @@ def replay(lines: list[str]) -> State | None:
         if record["e"] is not None:
             state.apply(record["e"])
             if response is None:
-                response = encode(handlers.respond_event(state, record["e"])[1])
+                response = handlers.respond_event(state, record["e"])[1]
         state.remember(caller, key, StoredResponse(path, body, status, response))
     return state
 
@@ -157,18 +154,19 @@ class Service:
                                              f"{state.highest_day}")
             event = route.decide(state, caller, params, body)
             state.apply(event)
-            status, payload = handlers.respond_event(state, event)
-            response = encode(payload)
+            status, response = handlers.respond_event(state, event)
         except ApiError as error:
             status, response = error.status, encode(error.body())
         stored = StoredResponse(request.path, canonical, status, response)
         state.remember(caller, key, stored)
         journalled = None if event is not None else response  # replay rebuilds an acceptance
-        self._record({"e": event, "i": [caller, key, request.path, canonical, status, journalled]})
+        # As encode({"e": event, "i": ...}), reusing the event's text where a handler has it.
+        self._record("".join(('{"e":', "null" if event is None else handlers.event_text(state, event),
+                              ',"i":', encode([caller, key, request.path, canonical, status,
+                                               journalled]), "}")))
         return Response(status, response.encode("utf-8"))
 
-    def _record(self, record: dict) -> None:
-        line = encode(record)
+    def _record(self, line: str) -> None:
         self._journal.append(line)
         self._exporter.add(line)
 

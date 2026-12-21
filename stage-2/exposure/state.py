@@ -11,7 +11,8 @@ from types import MappingProxyType
 
 from . import validate as v
 from .errors import invalid
-from .model import Advisory, Deployment, Exposure, Package, PlanInput, Range
+from .jsontext import encode
+from .model import Advisory, Deployment, Exposure, Package, PlanInput, Range, Upgrade
 from .planner import Memo
 from .risk import RiskLedger
 from .versions import VersionKey, key
@@ -107,7 +108,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._open_by_advisory: dict[str, set[str]] = {}
         self._sorted_by_deployment: dict[tuple[str, str | None], list[tuple[str, str]]] = {}
         self._risk = RiskLedger()
-        self.plans: dict[int, dict] = {}
+        self.plans: dict[int, str] = {}  # day -> the plan's JSON text
+        self._upgrade_views: dict[Upgrade, dict] = {}
+        self._view_texts: dict[int, str] = {}  # id of a view in _upgrade_views -> its JSON text
         self.responses: dict[tuple[str, str], StoredResponse] = {}
         # What plans read, kept as immutable objects replaced only when their content changes,
         # so the planner's memo can recognise what it has already evaluated.
@@ -152,6 +155,21 @@ class State:  # pylint: disable=too-many-instance-attributes
     def release_text(self, package: Package, version: VersionKey) -> str | None:
         """The text a release was released as, or None when that version is not released."""
         return self.releases.get(package, {}).get(version)
+
+    def upgrade_view(self, upgrade: Upgrade) -> dict:
+        """An upgrade as plans show it, naming the release as released (D-16).
+
+        Plans repeat the same upgrades day after day, so each view is built once and shared;
+        nobody changes a view.
+        """
+        view = self._upgrade_views.get(upgrade)
+        if view is None:
+            view = {"deployment_id": upgrade.deployment_id, "ecosystem": upgrade.package[0],
+                    "package": upgrade.package[1],
+                    "version": self.release_text(upgrade.package, upgrade.version)}
+            self._upgrade_views[upgrade] = view
+            self._view_texts[id(view)] = encode(view)  # views are never freed, so ids stay theirs
+        return view
 
     def _apply_freeze(self, event: dict) -> None:
         self.freezes.setdefault(event["deployment_id"], []).append((event["from"], event["until"]))
@@ -214,8 +232,14 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._grant(event["caller"], event["token"])
 
     def _apply_plan(self, event: dict) -> None:
-        self.plans[event["day"]] = {"day": event["day"], "slots": event["slots"],
-                                    "upgrades": event["upgrades"]}
+        """Keeps the plan as JSON text; a plan repeats known upgrades, whose texts are reused."""
+        texts = [self._view_texts.get(id(upgrade)) for upgrade in event["upgrades"]]
+        if None in texts:  # replayed from the journal: not views of this state
+            text = encode({"day": event["day"], "slots": event["slots"],
+                           "upgrades": event["upgrades"]})
+        else:
+            text = f'{{"day":{event["day"]},"slots":{event["slots"]},"upgrades":[{",".join(texts)}]}}'
+        self.plans[event["day"]] = text
 
     def _reconsider(self, deployment_id: str, advisory: Advisory, day: int) -> None:
         """Open or close the exposure of one deployment to one advisory (§1 rule 2, §9)."""

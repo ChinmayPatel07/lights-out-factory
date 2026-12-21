@@ -11,6 +11,7 @@ from typing import Any
 
 from . import validate as v
 from .errors import conflict, invalid, not_found
+from .jsontext import encode
 from .planner import plan
 from .state import State, team_caller
 
@@ -223,13 +224,11 @@ def decide_plan(state: State, caller: str, params: dict, body: dict) -> dict:  #
         raise conflict("already_planned", "that day already has a plan")
     upgrades = plan(state.plan_input(body["day"], body["slots"]), state.plan_memo)
     return {"t": "plan", "day": body["day"], "slots": body["slots"],
-            "upgrades": [{"deployment_id": u.deployment_id, **_named(u.package),
-                          "version": state.release_text(u.package, u.version)}
-                         for u in upgrades]}
+            "upgrades": [state.upgrade_view(u) for u in upgrades]}
 
 
-def respond_plan(state: State, event: dict) -> tuple[int, dict]:
-    return 201, {"plan": state.plans[event["day"]]}
+def respond_plan(state: State, event: dict) -> tuple[int, str]:
+    return 201, '{"plan":' + state.plans[event["day"]] + "}"
 
 
 # ---- exposures and summary (§9, §11) ------------------------------------------------------------
@@ -347,5 +346,14 @@ _RESPONDERS = {
 }
 
 
-def respond_event(state: State, event: dict) -> tuple[int, dict]:
-    return _RESPONDERS[event["t"]](state, event)
+def respond_event(state: State, event: dict) -> tuple[int, str]:
+    """The status and JSON text answering an event just applied."""
+    status, payload = _RESPONDERS[event["t"]](state, event)
+    return status, payload if isinstance(payload, str) else encode(payload)
+
+
+def event_text(state: State, event: dict) -> str:
+    """encode(event) for an event just applied; a plan's is assembled from its stored text."""
+    if event["t"] == "plan":
+        return '{"t":"plan",' + state.plans[event["day"]][1:]
+    return encode(event)
