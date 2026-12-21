@@ -5,7 +5,6 @@ state and returns the event to apply (or raises a refusal), and `respond` builds
 state after the event is applied. Reads have a single `read` step.
 """
 
-import bisect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -175,7 +174,7 @@ def parse_plan(body: Any) -> dict:
 def decide_plan(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
     if body["day"] in state.plans:
         raise conflict("already_planned", "that day already has a plan")
-    upgrades = plan(state.plan_input(body["day"], body["slots"]))
+    upgrades = plan(state.plan_input(body["day"], body["slots"]), state.plan_memo)
     return {"t": "plan", "day": body["day"], "slots": body["slots"],
             "upgrades": [{"deployment_id": u.deployment_id, "package": u.package,
                           "version": format_version(u.version)} for u in upgrades]}
@@ -194,17 +193,13 @@ def read_exposures(state: State, caller: str, params: dict, query: dict) -> dict
     limit = _limit(query.get("limit"))
     after = _after(query.get("after"))
     if deployment_id is not None:
-        keys = state.deployment_exposure_keys(deployment_id)
+        deployment_ids = [deployment_id]
     elif role_of(caller) == "team":
-        team_id = caller.split(":", 1)[1]
-        keys = [key for d in sorted(state.deployments) if state.deployments[d].team_id == team_id
-                for key in state.deployment_exposure_keys(d)]
+        deployment_ids = state.team_deployments[caller.split(":", 1)[1]]
     else:
-        keys = state.exposure_keys()
-    start = 0 if after is None else bisect.bisect_right(keys, after)
-    keys = keys[start:start + limit + 1]
-    return {"exposures": [state.exposure_view(k) for k in keys[:limit]],
-            "has_more": len(keys) > limit}
+        deployment_ids = state.deployment_order
+    keys, more = state.exposure_page(deployment_ids, after, limit)
+    return {"exposures": [state.exposure_view(k) for k in keys], "has_more": more}
 
 
 def _limit(raw: str | None) -> int:

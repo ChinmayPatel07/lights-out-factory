@@ -12,6 +12,8 @@ from types import MappingProxyType
 from . import validate as v
 from .errors import invalid
 from .model import Advisory, Deployment, Exposure, PlanInput, Range
+from .planner import Memo
+from .risk import RiskLedger
 from .versions import Version, format_version, parse
 
 FIX_DAYS = ((90, 7), (70, 30), (40, 90), (0, 180))  # severity floor, days to fix (§9)
@@ -75,6 +77,10 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.deployments = {
             d["deployment_id"]: DeploymentRecord(d["team_id"], d["criticality"], list(d["windows"]))
             for d in reset["deployments"]}
+        self.deployment_order = sorted(self.deployments)
+        self.team_deployments = {team_id: [d for d in self.deployment_order
+                                           if self.deployments[d].team_id == team_id]
+                                 for team_id in self.teams}
         self.token_callers: dict[str, str] = {}
         self.caller_tokens: dict[str, str] = {}
         self.used_tokens: set[str] = set()
@@ -83,19 +89,26 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._grant("ops", reset["ops_token"])
         for t in reset["teams"]:
             self._grant(team_caller(t["team_id"]), t["token"])
-        self.releases: dict[str, list[Version]] = {}
+        self.releases: dict[str, tuple[Version, ...]] = {}  # per package, ascending
         self.release_set: set[tuple[str, Version]] = set()
         self.advisories: dict[str, Advisory] = {}
         self.advisories_by_package: dict[str, list[str]] = {}
         self.running: dict[str, set[str]] = {}  # package -> deployments running it
         self.exposures: dict[tuple[str, str], Exposure] = {}
         self._open_by_deployment: dict[str, set[str]] = {}
-        self._sorted_exposures: list[tuple[str, str]] | None = None
+        self._open_by_advisory: dict[str, set[str]] = {}
         self._sorted_by_deployment: dict[str, list[tuple[str, str]]] = {}
-        self._summary: dict | None = None
-        self._planning: tuple | None = None  # what plans read; plans and tokens leave it intact
+        self._risk = RiskLedger()
         self.plans: dict[int, dict] = {}
         self.responses: dict[tuple[str, str], StoredResponse] = {}
+        # What plans read, kept as immutable objects replaced only when their content changes,
+        # so the planner's memo can recognise what it has already evaluated.
+        self._plan_deployments: dict[str, Deployment] = {}
+        for deployment_id in self.deployments:
+            self._refresh_plan_deployment(deployment_id)
+        self._plan_exposures: dict[str, tuple[Exposure, ...]] = {}
+        self._stale_plan_exposures: set[str] = set()
+        self.plan_memo = Memo()
 
     # ---- tokens ---------------------------------------------------------------------------
 
@@ -112,14 +125,13 @@ class State:  # pylint: disable=too-many-instance-attributes
     def apply(self, event: dict) -> None:
         getattr(self, "_apply_" + event["t"])(event)
         self.highest_day = max(self.highest_day, event["day"])
-        self._summary = None
-        if event["t"] not in ("plan", "token"):
-            self._planning = None
 
     def _apply_release(self, event: dict) -> None:
-        version = parse(event["version"])
-        bisect.insort(self.releases.setdefault(event["package"], []), version)
-        self.release_set.add((event["package"], version))
+        package, version = event["package"], parse(event["version"])
+        found = list(self.releases.get(package, ()))
+        bisect.insort(found, version)
+        self.releases[package] = tuple(found)
+        self.release_set.add((package, version))
 
     def _apply_advisory(self, event: dict) -> None:
         ranges = tuple(Range(parse(r["introduced"]), parse(r["fixed"])) for r in event["ranges"])
@@ -131,8 +143,13 @@ class State:  # pylint: disable=too-many-instance-attributes
             self._reconsider(deployment_id, advisory, event["day"])
 
     def _apply_exploited(self, event: dict) -> None:
-        advisory = self.advisories[event["advisory_id"]]
-        self.advisories[advisory.advisory_id] = replace(advisory, exploited_day=event["day"])
+        advisory_id = event["advisory_id"]
+        exposures = [self.exposures[(d, advisory_id)]
+                     for d in self._open_by_advisory.get(advisory_id, ())]
+        self._count(exposures, -1)
+        self.advisories[advisory_id] = replace(self.advisories[advisory_id],
+                                               exploited_day=event["day"])
+        self._count(exposures, 1)
 
     def _apply_scan(self, event: dict) -> None:
         deployment_id = event["deployment_id"]
@@ -147,13 +164,20 @@ class State:  # pylint: disable=too-many-instance-attributes
         for package in before.keys() | record.packages.keys():
             for advisory_id in self.advisories_by_package.get(package, ()):
                 self._reconsider(deployment_id, self.advisories[advisory_id], event["day"])
+        self._refresh_plan_deployment(deployment_id)
 
     def _apply_change(self, event: dict) -> None:
-        record = self.deployments[event["deployment_id"]]
+        deployment_id = event["deployment_id"]
+        record = self.deployments[deployment_id]
+        exposures = [self.exposures[(deployment_id, a)]
+                     for a in self._open_by_deployment.get(deployment_id, ())]
+        self._count(exposures, -1)
         if "criticality" in event:
             record.criticality = event["criticality"]
         if "windows" in event:
             record.windows = list(event["windows"])
+        self._count(exposures, 1)
+        self._refresh_plan_deployment(deployment_id)
 
     def _apply_token(self, event: dict) -> None:
         self._grant(event["caller"], event["token"])
@@ -168,18 +192,35 @@ class State:  # pylint: disable=too-many-instance-attributes
         version = self.deployments[deployment_id].packages.get(advisory.package)
         holds = version is not None and advisory.affects(version)
         if holds and key not in self.exposures:
-            self.exposures[key] = Exposure(deployment_id, advisory.advisory_id, day,
-                                           fix_by(day, advisory.severity))
+            exposure = Exposure(deployment_id, advisory.advisory_id, day,
+                                fix_by(day, advisory.severity))
+            self.exposures[key] = exposure
             self._open_by_deployment.setdefault(deployment_id, set()).add(advisory.advisory_id)
-            self._exposures_changed(deployment_id)
+            self._open_by_advisory.setdefault(advisory.advisory_id, set()).add(deployment_id)
+            self._count([exposure], 1)
         elif not holds and key in self.exposures:
-            del self.exposures[key]
+            self._count([self.exposures.pop(key)], -1)
             self._open_by_deployment[deployment_id].discard(advisory.advisory_id)
-            self._exposures_changed(deployment_id)
-
-    def _exposures_changed(self, deployment_id: str) -> None:
-        self._sorted_exposures = None
+            self._open_by_advisory[advisory.advisory_id].discard(deployment_id)
+        else:
+            return
         self._sorted_by_deployment.pop(deployment_id, None)
+        self._stale_plan_exposures.add(deployment_id)
+
+    def _count(self, exposures: list[Exposure], sign: int) -> None:
+        """Move exposures into (1) or out of (-1) the risk totals at their current weights."""
+        for exposure in exposures:
+            advisory = self.advisories[exposure.advisory_id]
+            exploited = advisory.exploited_day is not None
+            base = (self.deployments[exposure.deployment_id].criticality * advisory.severity
+                    * (10 if exploited else 1))
+            self._risk.add(exposure.fix_by, base, exploited, sign)
+
+    def _refresh_plan_deployment(self, deployment_id: str) -> None:
+        record = self.deployments[deployment_id]
+        self._plan_deployments[deployment_id] = Deployment(
+            deployment_id, record.criticality, frozenset(record.windows),
+            MappingProxyType(dict(record.packages)))
 
     # ---- retries --------------------------------------------------------------------------
 
@@ -188,14 +229,22 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     # ---- reads ----------------------------------------------------------------------------
 
-    def exposure_keys(self) -> list[tuple[str, str]]:
-        """Every open exposure's (deployment_id, advisory_id), in that order."""
-        if self._sorted_exposures is None:
-            self._sorted_exposures = sorted(self.exposures)
-        return self._sorted_exposures
+    def exposure_page(self, deployment_ids: list[str], after: tuple[str, str] | None,
+                      limit: int) -> tuple[list[tuple[str, str]], bool]:
+        """Up to `limit` open exposure keys of these deployments (sorted ids) that sort after
+        `after`, and whether more follow."""
+        start = 0 if after is None else bisect.bisect_left(deployment_ids, after[0])
+        page: list[tuple[str, str]] = []
+        for deployment_id in deployment_ids[start:]:
+            keys = self._deployment_exposure_keys(deployment_id)
+            if after is not None and deployment_id == after[0]:
+                keys = keys[bisect.bisect_right(keys, after):]
+            page.extend(keys[:limit + 1 - len(page)])
+            if len(page) > limit:
+                return page[:limit], True
+        return page, False
 
-    def deployment_exposure_keys(self, deployment_id: str) -> list[tuple[str, str]]:
-        """One deployment's open exposures, in advisory_id order."""
+    def _deployment_exposure_keys(self, deployment_id: str) -> list[tuple[str, str]]:
         keys = self._sorted_by_deployment.get(deployment_id)
         if keys is None:
             advisory_ids = sorted(self._open_by_deployment.get(deployment_id, ()))
@@ -203,29 +252,19 @@ class State:  # pylint: disable=too-many-instance-attributes
             self._sorted_by_deployment[deployment_id] = keys
         return keys
 
-    def weight(self, exposure: Exposure, day: int) -> int:
-        """An open exposure's weight on `day` (§11)."""
-        advisory = self.advisories[exposure.advisory_id]
-        exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
-        return (self.deployments[exposure.deployment_id].criticality * advisory.severity
-                * (10 if exploited else 1) * (5 if day > exposure.fix_by else 1))
-
     def plan_input(self, day: int, slots: int) -> PlanInput:
-        if self._planning is None:
-            self._planning = self._planning_view()
-        return PlanInput(day, slots, *self._planning)
-
-    def _planning_view(self) -> tuple:
-        """Immutable copies of what a plan reads: deployments, releases, advisories, exposures."""
-        deployments = {
-            deployment_id: Deployment(deployment_id, record.criticality,
-                                      frozenset(record.windows),
-                                      MappingProxyType(dict(record.packages)))
-            for deployment_id, record in self.deployments.items()}
-        releases = {package: tuple(found) for package, found in self.releases.items()}
-        exposures = tuple(self.exposures[key] for key in self.exposure_keys())
-        return (MappingProxyType(deployments), MappingProxyType(releases),
-                MappingProxyType(dict(self.advisories)), exposures)
+        """What a plan reads. The mappings are live read-only views, valid during the call."""
+        for deployment_id in self._stale_plan_exposures:
+            open_ids = self._open_by_deployment.get(deployment_id)
+            if open_ids:
+                self._plan_exposures[deployment_id] = tuple(
+                    self.exposures[(deployment_id, a)] for a in sorted(open_ids))
+            else:
+                self._plan_exposures.pop(deployment_id, None)
+        self._stale_plan_exposures.clear()
+        return PlanInput(day, slots, MappingProxyType(self._plan_deployments),
+                         MappingProxyType(self.releases), MappingProxyType(self.advisories),
+                         MappingProxyType(self._plan_exposures))
 
     def deployment_view(self, deployment_id: str) -> dict:
         record = self.deployments[deployment_id]
@@ -254,19 +293,7 @@ class State:  # pylint: disable=too-many-instance-attributes
                 "overdue": self.highest_day > exposure.fix_by}
 
     def summary_view(self) -> dict:
-        """The summary at the highest accepted day, computed once per change of state."""
-        if self._summary is None:
-            self._summary = self._summarise()
-        return self._summary
-
-    def _summarise(self) -> dict:
-        day = self.highest_day
-        exposures = list(self.exposures.values())
-        return {"day": day, "open_exposures": len(exposures),
-                "overdue": sum(1 for e in exposures if day > e.fix_by),
-                "exploited_open": sum(1 for e in exposures
-                                      if self.advisories[e.advisory_id].exploited_day is not None),
-                "risk": sum(self.weight(e, day) for e in exposures)}
+        return self._risk.summary(self.highest_day)
 
 
 def _optional(version: Version | None) -> str | None:

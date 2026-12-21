@@ -52,7 +52,7 @@ class PlanInput:
     deployments: Mapping[str, Deployment]
     releases: Mapping[str, Sequence[Version]]  # per package, ascending
     advisories: Mapping[str, Advisory]
-    exposures: Sequence[Exposure]  # every open exposure
+    exposures: Mapping[str, Sequence[Exposure]]  # per deployment; absent when it has none
 
 
 @dataclass(frozen=True)

@@ -57,3 +57,18 @@ def test_reply_is_framed_json(port, raw, status, code):
 def test_head_has_headers_only(port):
     head, body = exchange(port, b"HEAD /nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     assert head.split(b" ")[1] == b"404" and body == b""
+
+
+def test_chunked_body_is_read(port):
+    body = b'{"teams":[],"deployments":[],"feed_token":"f","scanner_token":"s","ops_token":"o"}'
+    chunks = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+    head, _ = exchange(port, b"POST /_test/reset HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                             b"Transfer-Encoding: chunked\r\n\r\n" + chunks)
+    assert head.split(b" ")[1] == b"204"
+
+
+def test_malformed_chunk_is_refused(port):
+    head, body = exchange(port, b"POST /releases HTTP/1.1\r\nHost: x\r\n"
+                                b"Transfer-Encoding: chunked\r\n\r\nzz\r\n")
+    assert head.split(b" ")[1] == b"422"
+    assert json.loads(body)["error"]["code"] == "validation_failed"

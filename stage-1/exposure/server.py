@@ -59,19 +59,45 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, body.encode("utf-8"))
 
     def _serve(self) -> None:
-        length = self.headers.get("Content-Length", "0")
-        if not (length.isascii() and length.isdigit() and len(length) <= 12) \
-                or int(length) > MAX_BODY:
+        body = self._read_body()
+        if body is None:
             self._send(422, b'{"error":{"code":"validation_failed",'
-                            b'"message":"a body needs a valid Content-Length"}}')
+                            b'"message":"the request body is not readable"}}')
             self.close_connection = True
             return
-        body = self.rfile.read(int(length))
         url = urlsplit(self.path)
         headers = {name.lower(): value for name, value in self.headers.items()}
         response = self.server.service.handle(
             Request(self.command, url.path, url.query, headers, body))
         self._send(response.status, response.body)
+
+    def _read_body(self) -> bytes | None:
+        """The request body by Content-Length or chunked encoding; None when unreadable."""
+        if self.headers.get("Transfer-Encoding", "").strip().lower() == "chunked":
+            return self._read_chunked()
+        length = self.headers.get("Content-Length", "0")
+        if not (length.isascii() and length.isdigit() and len(length) <= 12) \
+                or int(length) > MAX_BODY:
+            return None
+        return self.rfile.read(int(length))
+
+    def _read_chunked(self) -> bytes | None:
+        body = b""
+        while True:
+            size_line = self.rfile.readline(1024).split(b";", 1)[0].strip()
+            try:
+                size = int(size_line, 16)
+            except ValueError:
+                return None
+            if size < 0 or len(body) + size > MAX_BODY:
+                return None
+            if size == 0:
+                while self.rfile.readline(1024).strip():  # trailers end with a blank line
+                    pass
+                return body
+            body += self.rfile.read(size)
+            if self.rfile.read(2) != b"\r\n":
+                return None
 
     def _send(self, status: int, body: bytes) -> None:
         self.send_response(status)
