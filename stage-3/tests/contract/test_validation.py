@@ -63,7 +63,7 @@ def test_release_edges_accepted():
         ok(release(version), 201)
     echo = ok(release("1.0.0", package="a" * 64, day=2), 201).json()
     assert echo == {"release": {"ecosystem": "plain", "package": "a" * 64,
-                                "version": "1.0.0", "day": 2}}
+                                "version": "1.0.0", "day": 2, "requires": []}}
     refused(release("0.0.0", day=2), 409, "already_released")
 
 

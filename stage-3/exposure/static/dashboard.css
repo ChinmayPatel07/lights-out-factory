@@ -63,11 +63,12 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 [data-testid="exposures"] { min-height: 1px; }
 .row {
   display: grid; gap: var(--s3); padding: var(--s3) var(--s4); align-items: baseline;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 1.2fr) minmax(0, 0.8fr) 6.5rem;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.2fr) minmax(0, 1.1fr) minmax(0, 0.7fr) 6.5rem;
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
 }
 [data-testid="exposures"] .row { border-top: 1px solid var(--line); }
 .row.head { font-size: 0.875rem; font-weight: 600; color: var(--muted); }
+.none { color: var(--muted); }
 .badge { display: inline-block; padding: 0 var(--s2); border-radius: 999px; font-size: 0.875rem; font-weight: 600; background: var(--calm-bg); }
 .badge.exploited { background: var(--hot-bg); color: var(--hot); }
 .badge.overdue { background: var(--late-bg); color: var(--late); }

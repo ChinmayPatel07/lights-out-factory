@@ -69,6 +69,8 @@ function exposureRow(exposure) {
     cell("Deployment", exposure.deployment_id),
     cell("Advisory", exposure.advisory_id),
     cell("Package", `${exposure.ecosystem} ${exposure.package}`, `${id}-package`),
+    cell("Via", exposure.via.join(", ") || "none", null,
+         exposure.via.length ? null : "none"),
     cell("Version", exposure.version, `${id}-version`),
     cell("Fix by day", exposure.fix_by, `${id}-due`),
     cell("State", state, `${id}-state`, `badge ${state}`));
