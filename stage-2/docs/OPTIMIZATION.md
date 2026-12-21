@@ -25,6 +25,7 @@ keeps one per state. world_2 raises on any break of rules 3 or 4, and none did.
 |---|---|---|---|---|---|
 | default (200 deployments, 90 days) | 1-8 (used for tuning) | 439,177,912 | 164,640,792 | 62.51% | 56.43% |
 | default | 101-108 (not used for tuning) | 419,268,127 | 159,003,866 | 62.08% | 54.99% |
+| largest (300 deployments, 180 days) | 1-4 (not used for tuning) | 607,503,450 | 203,367,866 | 66.52% | 62.24% |
 
 Seeds 1-8, one by one:
 
@@ -36,7 +37,10 @@ Seeds 1-8, one by one:
 
 ## Why it wins
 
-Capacity is what limits the result, so what matters is what each slot buys. The starting
+Capacity is what limits the result, so what matters is what each slot buys. Over the default
+quarters of seeds 1-8 a day has 14.7 slots on average and, after the plan, about 110 (deployment,
+package) pairs (median 107) that could have been upgraded to close something. The slots go to
+4.7 shared releases, which upgrade 49 pairs between them, and 9.8 plain upgrades. The starting
 policy takes the oldest release that closes one exposure, on one deployment at a time: it leaves
 the pair open to the package's other advisories, and it does not look for the release that many
 deployments can share.
@@ -87,22 +91,34 @@ A plan is the same with or without the memo, so a restart or an import (which st
 cannot change it. The garbage collector is paused while a plan is made: a plan creates no
 reference cycle, and collections meanwhile rescanned the whole state.
 
+Planner alone, one core, ms as median / slowest (`bench/timing.py`):
+
+| Input | Open exposures | Starting policy | Cold | Same day | New day | After a new exploit flag |
+|---|---|---|---|---|---|---|
+| busiest day of a largest quarter | 5,738 | 5.8 / 6.3 | 5.1 / 5.3 | 0.1 / 0.1 | 1.4 / 2.3 | 0.9 / 1.7 |
+| full volume, mostly recent versions | 10,062 | 17.7 / 18.1 | 45 / 46 | 0.1 / 0.2 | 0.2 / 16 | 10 / 11 |
+| full volume, hardly two alike | 48,778 | 175 / 188 | 36 / 36 | 0.1 / 0.2 | 0.2 / 13 | 8.2 / 8.9 |
+| everything exposed | 54,000 | 511 / 523 | 34 / 35 | 0.2 / 0.2 | 0.2 / 12 | 7.1 / 7.5 |
+
+Cold is a first plan with no memo, as after a restart; then, with the memo, the same day again,
+each of the 50 days after, and 30 plans each after one more advisory is flagged.
+
 In Docker (2 CPUs, 3 GiB), on the verifier's hardest load cases
 (`tests/verifier/test_load.py -k hardly`: about 48,000 open exposures whose ranges, versions and
 fix-by days hardly repeat; 50 plans for days 7 to 56 at once after a restart), worst reply in
-seconds:
+seconds over the verifier's run and mine:
 
 | Ecosystems | A window every day | A day off, a different one per deployment |
 |---|---|---|
-| plain | 0.29 | 0.27 |
-| heron | 0.68 | 0.58 to 0.77 (4 runs) |
-| all four | 0.53 | 0.79 |
+| plain | 0.28 to 0.29 | 0.25 to 0.27 |
+| heron | 0.61 to 0.68 | 0.58 to 0.77 |
+| all four | 0.53 | 0.61 to 0.79 |
 
 The day off is the worst case: consecutive days then have different deployments to upgrade, so
 each day is planned anew. Some of the 50 requests can arrive late and be refused as `stale_time`;
 with all 50 accepted one at a time, the heron case with a day off needs 1.03 s of server work
 (planner 0.56 s, median 11.6 ms a plan), so a run that refuses none can come near the 1 s limit.
-`bench/timing.py` times the planner alone on four inputs.
+On the other load shapes, fifty days at once take 0.30 s and the mixed load 0.24 s.
 
 ## Experiments
 
@@ -113,6 +129,7 @@ A change was kept only if it clearly did better on these seeds and held up on se
 
 | Change | Gap | Loss against kept | Kept |
 |---|---|---|---|
+| Releases priced one deployment at a time (sharing only saves slots) | 57.58% | +13.2% (101-108: +13.6%, worse on every seed) | no: group pricing is the largest single gain |
 | No free riders (rule 6) | 62.12% | +1.06% (101-108: +1.62%, worse on every seed) | no: riders stay |
 | Shared releases' value × 0.7 / 0.85 / 1.2 / 1.5 / 3 against plain pairs | 62.15 / 62.53 / 62.44 / 62.13 / 59.70% | +0.98 / −0.06 / +0.18 / +1.01 / +7.49% | 1 stays |
 
