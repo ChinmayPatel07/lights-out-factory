@@ -22,8 +22,10 @@ State is kept in an append-only journal at `$DATA_DIR/journal.jsonl` (default
 `/var/lib/exposure`), fsynced before each response. It survives a container restart, including a
 kill. To keep it across containers, mount a volume there: `-v exposure-data:/var/lib/exposure`.
 
-`POST /_test/import` accepts documents exported by this service and by the stage-1 service; a
-stage-1 document's packages are all in the `plain` ecosystem.
+`GET /_test/export` returns the journal compressed (zlib, base64) and signed; it is kept up to date
+as the journal grows, so an export stays fast after a whole quarter of large plans.
+`POST /_test/import` accepts documents exported by this service and by the stage-1 service (up to
+1 GiB of request body); a stage-1 document's packages are all in the `plain` ecosystem.
 
 ## Without Docker
 

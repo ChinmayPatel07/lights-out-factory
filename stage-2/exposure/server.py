@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from .service import Request, Service
 
 MAX_BODY = 64 * 1024 * 1024
+# A stage-1 export lists a whole quarter's journal uncompressed, so an import may be far larger.
+MAX_IMPORT_BODY = 1024 * 1024 * 1024
 
 
 class Server(ThreadingHTTPServer):
@@ -73,28 +75,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_body(self) -> bytes | None:
         """The request body by Content-Length or chunked encoding; None when unreadable."""
+        limit = MAX_IMPORT_BODY if urlsplit(self.path).path == "/_test/import" else MAX_BODY
         if self.headers.get("Transfer-Encoding", "").strip().lower() == "chunked":
-            return self._read_chunked()
+            return self._read_chunked(limit)
         length = self.headers.get("Content-Length", "0")
         if not (length.isascii() and length.isdigit() and len(length) <= 12) \
-                or int(length) > MAX_BODY:
+                or int(length) > limit:
             return None
         return self.rfile.read(int(length))
 
-    def _read_chunked(self) -> bytes | None:
-        body = b""
+    def _read_chunked(self, limit: int) -> bytes | None:
+        body = bytearray()  # appending to bytes would copy the whole body per chunk
         while True:
             size_line = self.rfile.readline(1024).split(b";", 1)[0].strip()
             try:
                 size = int(size_line, 16)
             except ValueError:
                 return None
-            if size < 0 or len(body) + size > MAX_BODY:
+            if size < 0 or len(body) + size > limit:
                 return None
             if size == 0:
                 while self.rfile.readline(1024).strip():  # trailers end with a blank line
                     pass
-                return body
+                return bytes(body)
             body += self.rfile.read(size)
             if self.rfile.read(2) != b"\r\n":
                 return None
