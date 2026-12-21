@@ -102,24 +102,24 @@ class Api:
     def release(self, package, version, day=0, **kw):
         """`package` is "name" (ecosystem omitted) or "ecosystem/name", here and below."""
         return self.post("/releases", {**named(package), "version": version, "day": day},
-                         token=FEED, **kw)
+                         **{"token": FEED, **kw})
 
     def advisory(self, advisory_id, package, ranges, severity=75, likelihood=100, day=0, **kw):
         body = {"advisory_id": advisory_id, **named(package),
                 "ranges": [{"introduced": a, "fixed": b} for a, b in ranges],
                 "severity": severity, "likelihood": likelihood, "day": day}
-        return self.post("/advisories", body, token=FEED, **kw)
+        return self.post("/advisories", body, **{"token": FEED, **kw})
 
     def exploited(self, advisory_id, day, **kw):
-        return self.post(f"/advisories/{advisory_id}/exploited", {"day": day}, token=FEED, **kw)
+        return self.post(f"/advisories/{advisory_id}/exploited", {"day": day}, **{"token": FEED, **kw})
 
     def scan(self, deployment_id, packages, day=0, **kw):
         body = {"day": day, "packages": [{**named(p), "version": v} for p, v in packages.items()]}
-        return self.post(f"/deployments/{deployment_id}/scans", body, token=SCANNER, **kw)
+        return self.post(f"/deployments/{deployment_id}/scans", body, **{"token": SCANNER, **kw})
 
     def yank(self, package, version, day=0, **kw):
         return self.post("/yanks", {**named(package), "version": version, "day": day},
-                         token=FEED, **kw)
+                         **{"token": FEED, **kw})
 
     def freeze(self, deployment_id, start, until, day=0, token=OPS, **kw):
         body = {"deployment_id": deployment_id, "from": start, "until": until, "day": day}
