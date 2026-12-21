@@ -23,7 +23,8 @@ docs/OPTIMIZATION.md records what each rule is worth.
 Speed: all requests share one lock, so a plan must not redo the whole fleet's work. A Memo keeps
 what was worked out before, beside what it was worked out from, and uses it again only while that
 still holds: scores while the deployment, its exposures and the package are unchanged and the day
-has not changed their weights; upgrade records while the deployment moves to the same version.
+has not changed their weights; upgrade records while the deployment moves to the same version; and
+the whole plan while every input to it is unchanged, as on a new day on which nothing happened.
 """
 
 from bisect import bisect_left, bisect_right
@@ -167,14 +168,15 @@ class Pair:
         self.scores: Scores | None = None
 
     def evaluate(self, catalog: Catalog, day: int) -> None:
-        self.catalog, self.first = catalog, catalog.first(self.running)
+        if catalog is not self.catalog:
+            self.catalog, self.first = catalog, catalog.first(self.running)
         self.scores = catalog.scores(self.exposed, self.first, day)
 
 
 class Fleet:
     """One deployment's pairs, ranked."""
     __slots__ = ("deployment", "exposures", "criticality", "factor", "pairs", "catalogs",
-                 "since", "until", "stamp", "plain", "shared", "closable", "weighted")
+                 "since", "until", "stamp", "plain", "shared", "closable", "weighted", "ranking")
 
     def __init__(self, deployment: Deployment, exposures: Sequence[Exposure],
                  advisories: Mapping[str, Advisory], before: "Fleet | None"):
@@ -201,6 +203,7 @@ class Fleet:
         self.shared: list[tuple[Package, Scores]] = []
         self.closable: list[Package] = []
         self.weighted: dict[int, list] = {}                   # weekday -> (package, scores)
+        self.ranking = None         # a new object whenever the ranking changes
 
     def made_from(self, deployment: Deployment, exposures: Sequence[Exposure]) -> bool:
         if deployment is not self.deployment:
@@ -231,7 +234,7 @@ class Fleet:
             until = min(until, pair.scores.until)
         self.since, self.until, self.stamp = since, until, stamp
         if changed:
-            self.catalogs = found
+            self.catalogs, self.ranking = found, object()
             self.plain, self.shared, self.closable, self.weighted = [], [], [], {}
             for (package, pair), catalog in zip(self.pairs.items(), found):
                 if catalog is None:
@@ -269,6 +272,8 @@ class Memo:
         self.groups: dict[tuple[Package, VersionKey], tuple[list[str], list[Upgrade]]] = {}
         self.seen: dict[str, Deployment] = {}                      # as indexed in `runs`
         self.runs: dict[Package, dict[str, VersionKey]] = {}       # package -> who runs what
+        self.inputs: list | None = None                            # of the latest plan, and
+        self.planned: list[Upgrade] = []                           # the plan itself
 
 
 class Offer:
@@ -376,11 +381,16 @@ def plan(inp: PlanInput, memo: Memo | None = None) -> list[Upgrade]:
         return []
     catalogs = _catalogs(inp, memo)
     fleets: dict[str, Fleet] = {}
-    offers: dict[Package, Offer] = {}
-    queues = []
+    # Everything the plan is made from. Packages and their weights: the stamp and each ranking.
+    # Deployments: those that may be upgraded today, with their weekday factor or, unexposed, as
+    # they are.
+    inputs: list = [inp.slots, memo.stamp]
     for deployment_id, deployment in inp.deployments.items():
+        if weekday not in deployment.windows or deployment_id in inp.frozen:
+            continue
         exposures = inp.exposures.get(deployment_id)
-        if weekday not in deployment.windows or not exposures or deployment_id in inp.frozen:
+        if not exposures:
+            inputs.append(deployment)
             continue
         fleet = memo.fleet.get(deployment_id)
         if fleet is None or not fleet.made_from(deployment, exposures):
@@ -388,6 +398,21 @@ def plan(inp: PlanInput, memo: Memo | None = None) -> list[Upgrade]:
         if fleet.stamp != memo.stamp or not fleet.since <= day < fleet.until:
             fleet.refresh(catalogs, day, memo.stamp)
         fleets[deployment_id] = fleet
+        inputs.append(fleet.ranking)
+        inputs.append(fleet.factor[weekday])
+    if inputs != memo.inputs:
+        memo.planned = _draft(inp, memo, catalogs, fleets).upgrades
+        memo.inputs = inputs
+    return list(memo.planned)
+
+
+def _draft(inp: PlanInput, memo: Memo, catalogs: dict[Package, Catalog],
+           fleets: dict[str, Fleet]) -> Draft:
+    """Choose the day's upgrades from the fleets that may be upgraded."""
+    weekday = inp.day % 7
+    offers: dict[Package, Offer] = {}
+    queues = []
+    for deployment_id, fleet in fleets.items():
         for package, vector in fleet.on(weekday):
             offer = offers.get(package)
             if offer is None:
@@ -407,7 +432,7 @@ def plan(inp: PlanInput, memo: Memo | None = None) -> list[Upgrade]:
     if used < inp.slots:
         _fill(inp, fleets, bought, draft, used)
     _bring_along(inp, bought, draft)
-    return draft.upgrades
+    return draft
 
 
 def _catalogs(inp: PlanInput, memo: Memo) -> dict[Package, Catalog]:
