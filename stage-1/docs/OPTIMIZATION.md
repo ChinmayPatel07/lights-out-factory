@@ -21,17 +21,17 @@ the service; world_1 raises on any break of rules 3 or 4, and none did.
 
 | Quarters | Seeds | Starting policy loss | Planner loss | Mean gap | Worst seed |
 |---|---|---|---|---|---|
-| default (200 deployments, 90 days) | 1-8 (used for tuning) | 559,009,321 | 244,018,044 | 56.30% | 51.17% |
-| default | 101-108 (not used for tuning) | 531,800,328 | 252,235,182 | 52.00% | 45.72% |
-| largest (300 deployments, 180 days) | 1-4 | 909,589,164 | 378,257,476 | 58.67% | 53.09% |
+| default (200 deployments, 90 days) | 1-8 (used for tuning) | 559,009,321 | 241,658,125 | 56.73% | 51.84% |
+| default | 101-108 (not used for tuning) | 531,800,328 | 249,258,090 | 52.59% | 46.19% |
+| largest (300 deployments, 180 days) | 1-4 | 909,589,164 | 374,552,215 | 59.06% | 54.00% |
 
 Time per plan, one core (`bench/timing.py`; median / max of 15 calls):
 
 | Input | Open exposures | Starting policy | planner.py |
 |---|---|---|---|
-| busiest day of a largest quarter | 6,012 | 6.0 / 6.7 ms | 1.7 / 2.0 ms |
-| spec §2's full volume in every dimension | 10,925 | 21.1 / 24.3 ms | 10.8 / 21.8 ms |
-| worst case: everything exposed, no release clears a pair | 54,000 | 346 / 403 ms | 77 / 84 ms |
+| busiest day of a largest quarter | 6,012 | 5.9 / 6.3 ms | 1.8 / 2.1 ms |
+| spec §2's full volume in every dimension | 10,925 | 21.0 / 21.8 ms | 7.7 / 8.6 ms |
+| worst case: everything exposed, no release clears a pair | 54,000 | 329 / 331 ms | 68 / 70 ms |
 
 ## Why it wins
 
@@ -43,8 +43,10 @@ upgrade closes and moves to the newest such release.
 
 ## The rules in the planner
 
-1. Target: the release that closes the most weight; among equals, the newest.
-2. Rank by the weight that release closes (not by the heaviest single exposure).
+1. Target: the release that closes the most weight, less the weight of any exposure it would
+   newly open (another advisory's range can start above the running version); among equals, the
+   newest.
+2. Rank by that net weight (not by the heaviest single exposure).
 3. The overdue factor is averaged over the coming 7 days, so an exposure about to pass its fix-by
    day is taken before it does.
 4. Rank × (1 + 0.1 × (days to the deployment's next window − 1)).
@@ -91,4 +93,19 @@ All on default quarters, seeds 1-8. Mean gap and worst seed against the starting
 | b = 0.05 / 0.3 | 56.03 / 55.32% | 51.02 / 50.38% | no |
 | Penalty for packages with many advisories (wait and batch), 0.5 / 2 | 56.54 / 56.98% | 51.51 / 52.15% | not yet: needs a check on fresh seeds |
 
-The planner's own code scores 56.30% (it breaks exact ties differently from the experiment code).
+The committed code of rules 1-6 scored 56.30% (it breaks exact ties differently from the
+experiment code).
+
+### 4. Not opening new exposures (revision after accb5db)
+
+Rules 1-6 counted only what an upgrade closes. A newest release can sit inside a range that starts
+above the running version and whose fix is not out, so the upgrade opened a fresh exposure.
+Subtracting that weight (rule 1) is better on 19 of the 20 quarters and level on the other:
+
+| Quarters | Before | After |
+|---|---|---|
+| default, seeds 1-8 | 56.30% (worst 51.17%) | 56.73% (worst 51.84%) |
+| default, seeds 101-108 | 52.00% (worst 45.72%) | 52.59% (worst 46.19%) |
+| largest, seeds 1-4 | 58.67% (worst 53.09%) | 59.06% (worst 54.00%) |
+
+Kept.
