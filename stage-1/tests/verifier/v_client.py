@@ -4,6 +4,7 @@ import itertools
 import json
 import socket
 import subprocess
+import threading
 import time
 import urllib.parse
 import uuid
@@ -31,7 +32,23 @@ class Api:
     def __init__(self, base):
         parts = urllib.parse.urlsplit(base)
         self.base, self.host, self.port = base, parts.hostname, parts.port
-        self.timings = []
+        self.local = threading.local()
+        self.generation = 0
+
+    def forget_connections(self):
+        """Drop kept-alive connections, for example after the container restarted."""
+        self.generation += 1
+
+    def _connection(self, timeout):
+        """One kept-alive connection per thread, so a run does not exhaust host ports."""
+        held = getattr(self.local, "held", None)
+        if held is None or held[0] != (self.generation, timeout):
+            if held:
+                held[1].close()
+            held = ((self.generation, timeout),
+                    http.client.HTTPConnection(self.host, self.port, timeout=timeout))
+            self.local.held = held
+        return held[1]
 
     def call(self, method, path, body=None, token=None, key=None, raw=None, timeout=30):
         headers = {}
@@ -44,16 +61,16 @@ class Api:
             data = json.dumps(body).encode()
         if data is not None:
             headers["Content-Type"] = "application/json"
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        conn = self._connection(timeout)
         start = time.perf_counter()
         try:
             conn.request(method, path, body=data, headers=headers)
             res = conn.getresponse()
             payload = res.read()
-        finally:
+        except (OSError, http.client.HTTPException):
             conn.close()
+            raise
         elapsed = time.perf_counter() - start
-        self.timings.append((method, path.split("?")[0], elapsed))
         return Reply(res.status, payload, elapsed)
 
     def get(self, path, token=OPS, **kw):
@@ -168,6 +185,7 @@ class Container:
 
     def start(self):
         docker("start", self.name)
+        self.api.forget_connections()
         return self.wait()
 
     def restart_hard(self):
