@@ -120,16 +120,22 @@ def test_export_import_at_volume(full):
     assert full.summary() == seen
 
 
-def test_restart_at_volume(image):
+def test_a_whole_quarter_of_large_plans_at_volume(image):
+    """180 daily plans of 1,000 slots, then export, restart and import of that export."""
     box = Container(image)
     try:
         build(box.api, "all")
-        for day in range(1, 61):
-            assert box.api.plan(day, 1000).status == 201
+        for day in range(1, 181):
+            assert box.api.plan(day, 1000, timeout=60).status == 201
         seen = box.api.summary()
         took = box.restart_hard()
         print(f"healthy after restart in {took:.2f}s")
         assert box.api.summary() == seen
-        assert_fast([box.api.get("/_test/export", token=None)], "export after 60 plans")
+        exported = box.api.get("/_test/export", token=None, timeout=60)
+        print(f"export after 180 plans: {exported.elapsed:.3f}s, {len(exported.raw)} bytes")
+        imported = box.api.call("POST", "/_test/import", raw=exported.raw, timeout=60)
+        assert imported.status == 204, imported
+        assert_fast([imported], "import after 180 plans", limit=10.0)
+        assert_fast([exported], "export after 180 plans")
     finally:
         box.remove()
