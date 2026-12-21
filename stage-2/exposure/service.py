@@ -53,15 +53,21 @@ def parse_json(body: bytes) -> object:
 
 
 def replay(lines: list[str]) -> State | None:
-    """The state a journal describes: a reset line followed by applied requests."""
+    """The state a journal describes: a reset line followed by applied requests.
+
+    A line holds the request's event, if it changed anything, and what a retry must repeat. The
+    answer to an accepted change is null there: replay rebuilds it from the state the event leaves.
+    """
     if not lines:
         return None
     state = State(parse_reset(json.loads(lines[0])["reset"]))
     for line in lines[1:]:
         record = json.loads(line)
+        caller, key, path, body, status, response = record["i"]
         if record["e"] is not None:
             state.apply(record["e"])
-        caller, key, path, body, status, response = record["i"]
+            if response is None:
+                response = encode(handlers.respond_event(state, record["e"])[1])
         state.remember(caller, key, StoredResponse(path, body, status, response))
     return state
 
@@ -70,8 +76,9 @@ class Service:
     def __init__(self, journal_path: str):
         self._lock = threading.Lock()
         self._journal = Journal(journal_path)
-        self._lines = self._journal.load()
-        self._state = replay(self._lines)
+        lines = self._journal.load()
+        self._state = replay(lines)
+        self._exporter = transfer.Exporter(lines)
 
     def handle(self, request: Request) -> Response:
         if request.method == "GET":
@@ -97,7 +104,7 @@ class Service:
         if (request.method, path) == ("POST", "/_test/reset"):
             return self._reset(request)
         if (request.method, path) == ("GET", "/_test/export"):
-            return Response(200, transfer.export_document(self._lines))
+            return Response(200, self._exporter.document())
         if (request.method, path) == ("POST", "/_test/import"):
             return self._import(request)
         found = handlers.match(request.method, path)
@@ -150,23 +157,24 @@ class Service:
                                              f"{state.highest_day}")
             event = route.decide(state, caller, params, body)
             state.apply(event)
-            status, payload = route.respond(state, event)
+            status, payload = handlers.respond_event(state, event)
             response = encode(payload)
         except ApiError as error:
             status, response = error.status, encode(error.body())
         stored = StoredResponse(request.path, canonical, status, response)
         state.remember(caller, key, stored)
-        self._record({"e": event, "i": [caller, key, request.path, canonical, status, response]})
+        journalled = None if event is not None else response  # replay rebuilds an acceptance
+        self._record({"e": event, "i": [caller, key, request.path, canonical, status, journalled]})
         return Response(status, response.encode("utf-8"))
 
     def _record(self, record: dict) -> None:
         line = encode(record)
         self._journal.append(line)
-        self._lines.append(line)
+        self._exporter.add(line)
 
     def _start_over(self, lines: list[str], state: State | None) -> None:
         self._journal.rewrite(lines)
-        self._lines = lines
+        self._exporter = transfer.Exporter(lines)
         self._state = state
 
     # ---- test endpoints -------------------------------------------------------------------
@@ -183,5 +191,5 @@ class Service:
             state = replay(lines)
         except (ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise invalid("the export document cannot be restored") from exc
-        self._start_over(list(lines), state)
+        self._start_over(lines, state)
         return Response(204)

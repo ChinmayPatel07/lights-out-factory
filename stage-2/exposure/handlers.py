@@ -1,8 +1,8 @@
 """What each endpoint checks, decides and answers (spec §5-§11).
 
 A state-changing endpoint is split in three: `parse` validates the body (422), `decide` checks the
-state and returns the event to apply (or raises a refusal), and `respond` builds the answer from the
-state after the event is applied. Reads have a single `read` step.
+state and returns the event to apply (or raises a refusal), and `respond_event` builds the answer from
+the state after the event is applied. Reads have a single `read` step.
 """
 
 from collections.abc import Callable
@@ -285,7 +285,6 @@ class Route:  # pylint: disable=too-many-instance-attributes
     read: Callable[[State, str, dict, dict], dict] | None = None
     parse: Callable[[Any], dict] | None = None
     decide: Callable[[State, str, dict, dict], dict] | None = None
-    respond: Callable[[State, dict], tuple[int, dict]] | None = None
 
 
 def _roles(*names: str) -> frozenset[str]:
@@ -294,27 +293,27 @@ def _roles(*names: str) -> frozenset[str]:
 
 ROUTES = (
     Route("POST", "/releases", _roles("feed"),
-          parse=parse_release, decide=decide_release, respond=respond_release),
+          parse=parse_release, decide=decide_release),
     Route("POST", "/yanks", _roles("feed"),
-          parse=parse_release, decide=decide_yank, respond=respond_yank),
+          parse=parse_release, decide=decide_yank),
     Route("POST", "/freezes", _roles("ops", "team"),
-          parse=parse_freeze, decide=decide_freeze, respond=respond_freeze),
+          parse=parse_freeze, decide=decide_freeze),
     Route("POST", "/advisories", _roles("feed"),
-          parse=parse_advisory, decide=decide_advisory, respond=respond_advisory),
+          parse=parse_advisory, decide=decide_advisory),
     Route("POST", "/advisories/{id}/exploited", _roles("feed"), check_path=check_advisory,
-          parse=parse_day_only, decide=decide_exploited, respond=respond_exploited),
+          parse=parse_day_only, decide=decide_exploited),
     Route("GET", "/advisories/{id}", _roles("ops"), check_path=check_advisory,
           read=read_advisory),
     Route("POST", "/deployments/{id}/scans", _roles("scanner"), check_path=check_deployment,
-          parse=parse_scan, decide=decide_scan, respond=respond_deployment),
+          parse=parse_scan, decide=decide_scan),
     Route("POST", "/deployments/{id}/changes", _roles("ops"), check_path=check_deployment,
-          parse=parse_change, decide=decide_change, respond=respond_deployment),
+          parse=parse_change, decide=decide_change),
     Route("GET", "/deployments/{id}", _roles("ops", "team"), check_path=check_deployment,
           read=read_deployment),
     Route("POST", "/tokens", _roles("ops"),
-          parse=parse_token, decide=decide_token, respond=respond_token),
+          parse=parse_token, decide=decide_token),
     Route("POST", "/plans", _roles("ops"),
-          parse=parse_plan, decide=decide_plan, respond=respond_plan),
+          parse=parse_plan, decide=decide_plan),
     Route("GET", "/exposures", _roles("ops", "team"), read=read_exposures),
     Route("GET", "/summary", _roles("ops"), read=read_summary),
 )
@@ -337,3 +336,16 @@ def match(method: str, path: str) -> tuple[Route, dict] | None:
             return route, params
     return None
 
+
+
+# The answer to each kind of event, built from the state right after it is applied. Replaying the
+# journal reaches that same state, so an accepted change's answer need not be journalled (§12).
+_RESPONDERS = {
+    "release": respond_release, "yank": respond_yank, "freeze": respond_freeze,
+    "advisory": respond_advisory, "exploited": respond_exploited, "scan": respond_deployment,
+    "change": respond_deployment, "token": respond_token, "plan": respond_plan,
+}
+
+
+def respond_event(state: State, event: dict) -> tuple[int, dict]:
+    return _RESPONDERS[event["t"]](state, event)
