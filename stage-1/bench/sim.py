@@ -5,6 +5,7 @@ The quarter generator, the loss arithmetic and the checks of rules 3 and 4 are a
 handed a PlanInput built from exactly what the world has told the service.
 """
 
+import functools
 import importlib.util
 import os
 import sys
@@ -30,6 +31,7 @@ def _load_world():
 
 
 world_1 = _load_world()
+_parsed = functools.lru_cache(maxsize=None)(parse)
 
 
 class _NoService:
@@ -44,7 +46,14 @@ class SimWorld(world_1.World):
         self.policy = policy
         self.slowest = 0.0
         self.upgrades = 0
+        self.inside = {}        # memo of covered(): the simulator's hottest call
         super().__init__(quarter, _NoService())
+
+    def covered(self, key, v, ranges):
+        found = self.inside.get((id(ranges), v))
+        if found is None:
+            found = self.inside[(id(ranges), v)] = world_1.inside(v, ranges)
+        return found
 
     def send(self, path, token, body, *expected):
         self.accepted = max(self.accepted, body["day"])
@@ -65,13 +74,13 @@ class SimWorld(world_1.World):
     def plan_input(self, day, slots):
         deployments = {
             d: Deployment(d, row["criticality"], frozenset(row["windows"]),
-                          {p: parse(v) for p, v in (self.reported[d] or {}).items()})
+                          {p: _parsed(v) for p, v in (self.reported[d] or {}).items()})
             for d, row in self.deployments.items()}
-        releases = {p: sorted(parse(v) for v in vs) for p, vs in self.releases.items()}
+        releases = {p: sorted(_parsed(v) for v in vs) for p, vs in self.releases.items()}
         advisories = {
             a: Advisory(a, row["package"],
-                        tuple(Range(parse(r["introduced"]) if r["introduced"] else None,
-                                    parse(r["fixed"]) if r["fixed"] else None)
+                        tuple(Range(_parsed(r["introduced"]) if r["introduced"] else None,
+                                    _parsed(r["fixed"]) if r["fixed"] else None)
                               for r in row["ranges"]),
                         row["severity"], row["likelihood"], row["day"], row["exploited_day"])
             for a, row in self.advisories.items()}
