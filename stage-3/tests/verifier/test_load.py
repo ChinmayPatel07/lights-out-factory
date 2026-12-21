@@ -226,3 +226,235 @@ def test_plans_when_hardly_two_exposures_are_alike(image, ecosystems, rest_days)
             assert_fast([api.plan(130 + k, 1000)], "plan after a flag", status=201)
     finally:
         box.remove()
+
+
+# ---- stage 3 load shapes, fixed before the first verdict (D-22) -----------------------------
+# Uniform worst case: full volume where every release requires its cluster's other packages
+# (trios: two clients of one library, as in the specification; knots: five that all require
+# one another), requirement bands that force bundles, tight and ample slots, a rest day each.
+# Simulator-like: world_3's largest quarters of every profile played over HTTP.
+# History: a whole quarter of changes, then reads of every part of it, fifty at a time.
+
+BAND = 5
+
+
+def clusters(size, ecosystems):
+    """100 packages in clusters of `size` that share an ecosystem: [[package, ...], ...]."""
+    names = [f"c{i:02}p{j}" for i in range(100 // size) for j in range(size)]
+    out = []
+    for i in range(100 // size):
+        eco = ecosystems[i % len(ecosystems)]
+        out.append([f"{eco}/{n}" for n in names[i * size:(i + 1) * size]])
+    return out
+
+
+def requires_of(cluster, member, i, size):
+    """Release `i` of `member` requires what keeps its cluster in one band of versions."""
+    eco = cluster[0].split("/")[0]
+    low, high = i // BAND * BAND, i // BAND * BAND + BAND
+    if size == 3:       # a library and two clients of it
+        needed = [] if member == 0 else [cluster[0]]
+    else:               # all require one another
+        needed = [p for k, p in enumerate(cluster) if k != member]
+    return [(p.split("/")[1], TEXT[eco].format(low), TEXT[eco].format(high)) for p in needed]
+
+
+def build_bundles(api, size, ecosystems, rest_days):
+    rng = random.Random(3)
+    groups = clusters(size, ecosystems)
+    packages = [p for g in groups for p in g]
+    api.reset(teams=TEAMS, deployments=[
+        (d, t, c, [day for day in w if not rest_days or day != i % 7])
+        for i, (d, t, c, w) in enumerate(FLEET)])
+
+    def release(job):
+        g, member, i = job
+        package = groups[g][member]
+        return api.release(package, version(package, i), 0,
+                           requires_of(groups[g], member, i, size))
+
+    jobs = [(g, m, i) for g in range(len(groups)) for m in range(size) for i in range(30)]
+    assert_fast(together(release, jobs), "releases with requirements", status=201)
+    scans = []
+    for d, *_ in FLEET:
+        chosen = rng.sample(groups, 30 // size)
+        band = rng.randrange(0, 3)
+        scans.append((d, {p: version(p, band + rng.randrange(BAND)) for g in chosen for p in g}))
+    assert_fast(together(lambda s: api.scan(*s), scans), "scans", status=200)
+    for day in range(6):
+        batch = []
+        for i in range(day * 100, day * 100 + 100):
+            p = packages[(i * 7) % len(packages)]
+            batch.append((f"ADV-{i:03}", p, [(None, version(p, 5 + rng.randrange(24)))],
+                          rng.randrange(101), rng.randrange(1001), day))
+        assert_fast(together(lambda a: api.advisory(*a), batch), "advisories", status=201)
+    return packages
+
+
+@pytest.mark.parametrize("rest_days", [0, 1], ids=["every-day", "six-days-a-week"])
+@pytest.mark.parametrize("size,ecosystems", [(3, ECOSYSTEMS), (3, ["heron"]), (5, ECOSYSTEMS),
+                                             (5, ["wren"])],
+                         ids=["trios", "heron-trios", "knots", "wren-knots"])
+def test_plans_that_need_bundles(image, size, ecosystems, rest_days):
+    box = Container(image)
+    try:
+        api = box.api
+        build_bundles(api, size, ecosystems, rest_days)
+        print("open exposures", api.summary()["open_exposures"])
+        box.restart_hard()
+        assert_fast([api.plan(6, 1000)], "first plan after a restart", status=201)
+        for i, slots in enumerate((1, 2, 3, 5, 8, 13, 40, 200, 0, 1000)):
+            assert_fast([api.plan(7 + i, slots)], f"plan, {slots} slots", status=201)
+        box.restart_hard()
+        assert_fast(together(lambda i: api.plan(20 + i, 1000), range(50)),
+                    "cold, fifty days at once")
+        assert_fast(together(lambda i: api.plan(100 + i, (1, 3, 8, 40, 1000)[i % 5]), range(50)),
+                    "fifty days at once, tight and ample slots")
+        assert_fast(together(lambda i: api.plan(200 + i // 2, 1000) if i % 2
+                             else api.exploited(f"ADV-{i // 2:03}", 200 + i // 2), range(100)),
+                    "plans between exploit flags")
+    finally:
+        box.remove()
+
+
+@pytest.fixture(scope="module")
+def churned():
+    """The full fleet through a quarter: scans every day, flags, changes, freezes, releases."""
+    import os
+    image = os.environ.get("IMAGE")
+    if not image:
+        pytest.skip("needs IMAGE")
+    box = Container(image)
+    api, rng = box.api, random.Random(5)
+    packages = clusters(3, ECOSYSTEMS)
+    flat = [p for g in packages for p in g]
+    api.reset(teams=TEAMS, deployments=FLEET)
+
+    def release(job):
+        g, member, i = job
+        package = packages[g][member]
+        return api.release(package, version(package, i), 0, requires_of(packages[g], member, i, 3))
+
+    together(release, [(g, m, i) for g in range(len(packages)) for m in range(3)
+                       for i in range(30)])
+    together(lambda a: api.advisory(*a),
+             [(f"ADV-{i:03}", flat[(i * 7) % len(flat)],
+               [(None, version(flat[(i * 7) % len(flat)], 5 + rng.randrange(24)))],
+               rng.randrange(101), rng.randrange(1001), 0) for i in range(600)])
+    for day in range(180):
+        batch = rng.sample(FLEET, 40)
+        together(lambda row: api.scan(row[0], {p: version(p, rng.randrange(30))
+                                               for g in rng.sample(packages, 10) for p in g}, day),
+                 batch)
+        if day % 9 == 0:
+            api.exploited(f"ADV-{day:03}", day)
+        if day % 4 == 0:
+            api.change(batch[0][0], day, criticality=1 + day % 5)
+        if day % 6 == 0:
+            api.change(batch[1][0], day, windows=[day % 7, (day + 2) % 7])
+    api.plan(179, 1000)
+    yield box
+    box.remove()
+
+
+def test_reads_of_the_past_at_volume(churned):
+    api, rng = churned.api, random.Random(9)
+    print("open exposures at the end", api.summary()["open_exposures"])
+    days = [0, 1, 89, 90, 177, 178, 179] + [rng.randrange(180) for _ in range(43)]
+
+    def read(i):
+        day, kind = days[i % len(days)], i % 6
+        if kind == 0:
+            return api.get(f"/summary?as_of={day}")
+        if kind == 1:
+            return api.get(f"/exposures?as_of={day}&limit=500")
+        if kind == 2:
+            return api.get(f"/exposures?as_of={day}&limit=500&after=d150/ADV-100")
+        if kind == 3:
+            return api.get(f"/deployments/d{rng.randrange(300):03}?as_of={day}")
+        if kind == 4:
+            return api.get(f"/exposures?as_of={day}&ecosystem=crane&limit=500",
+                           token=f"tok-t{rng.randrange(20):02}")
+        return api.get(f"/exposures?as_of={day}&deployment_id=d{rng.randrange(300):03}")
+
+    for _ in range(2):
+        assert_fast(together(read, range(300)), "reads of the past", status=200)
+    for day in (0, 90, 179):
+        assert_fast([api.get(f"/exposures?as_of={day}&limit=500")], f"page as of day {day}",
+                    status=200)
+        assert_fast(together(lambda _: api.get(f"/summary?as_of={day}"), range(50)),
+                    f"summary as of day {day} x50", status=200)
+    mixed = together(lambda i: read(i) if i % 3 else api.plan(180 + i, 1000), range(150))
+    assert all(r.status in (200, 201, 409) for r in mixed)
+    assert_fast(mixed, "reads of the past between plans")
+
+
+def test_history_survives_restart_and_transfer_at_volume(churned):
+    api = churned.api
+    seen = [api.get(f"/summary?as_of={d}").body for d in (0, 45, 90, 179)]
+    exported = api.get("/_test/export", token=None, timeout=60)
+    assert_fast([exported], "export with a quarter's history", status=200)
+    print("export bytes", len(exported.raw))
+    took = churned.restart_hard()
+    print(f"healthy after restart in {took:.2f}s")
+    assert [api.get(f"/summary?as_of={d}").body for d in (0, 45, 90, 179)] == seen
+    imported = api.call("POST", "/_test/import", raw=exported.raw, timeout=60)
+    assert_fast([imported], "import with history", limit=10.0, status=204)
+    assert [api.get(f"/summary?as_of={d}").body for d in (0, 45, 90, 179)] == seen
+
+
+@pytest.mark.parametrize("variable", ["STAGE1_IMAGE", "STAGE2_IMAGE"])
+def test_importing_a_whole_earlier_quarter_at_volume_into_stage_3(image, variable):
+    name = os.environ.get(variable)
+    if not name:
+        pytest.skip(f"needs {variable}")
+    old, new = Container(name), Container(image)
+    try:
+        old.api.reset(teams=TEAMS, deployments=FLEET)
+        rng = random.Random(1)
+        names = [f"pkg-{i:03}" for i in range(100)]
+        together(lambda r: old.api.release(*r),
+                 [(p, f"1.{i}.0") for p in names for i in range(30)])
+        together(lambda a: old.api.advisory(*a),
+                 [(f"ADV-{i:03}", names[i % 100], [(None, "1.29.0")], rng.randrange(101),
+                   rng.randrange(1001)) for i in range(600)])
+        together(lambda s: old.api.scan(*s),
+                 [(d, {p: f"1.{rng.randrange(5)}.0" for p in rng.sample(names, 30)})
+                  for d, *_ in FLEET])
+        for day in range(1, 181):
+            assert old.api.plan(day, 1000, key=f"day{day}", timeout=60).status == 201
+        seen, first = old.api.summary(), old.api.plan(1, 1000, key="day1", timeout=60)
+        document = old.api.get("/_test/export", token=None, timeout=60)
+        imported = new.api.call("POST", "/_test/import", raw=document.raw, timeout=60)
+        print(f"{variable} export: {len(document.raw)} bytes")
+        assert_fast([imported], f"{variable} import", limit=10.0, status=204)
+        assert new.api.summary() == seen
+        again = new.api.plan(1, 1000, key="day1", timeout=60)
+        assert (again.status, again.raw) == (first.status, first.raw)
+        assert new.api.get("/summary?as_of=0").status == 422
+        assert_fast([new.api.get("/_test/export", token=None, timeout=60)], "export of it")
+        new.restart_hard()
+        assert new.api.summary() == seen
+    finally:
+        old.remove()
+        new.remove()
+
+
+def test_the_simulator_quarters_play_in_time(image):
+    """world_3's largest quarters, every profile: its own rule checks, every answer timed."""
+    import sys
+    sys.path.insert(0, "/Users/chinmaysmac/starfield-buildathon-2026/challenges/exposure/test")
+    import world_1
+    import world_3
+    for profile in world_3.PROFILES:
+        box = Container(image)
+        try:
+            service = world_1.Http(box.api.base, limit=1.0)
+            world = world_3.World(world_3.make_quarter(11, profile=profile,
+                                                       **world_3.largest(profile)), service)
+            result = world.play()
+            world_3.audit(world, "all")
+            print(f"{profile}: loss {result.loss:,}, slowest answer {service.slowest:.3f}s")
+            assert service.slowest < 1.0
+        finally:
+            box.remove()
