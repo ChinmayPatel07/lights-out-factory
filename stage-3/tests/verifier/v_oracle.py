@@ -1,4 +1,8 @@
-"""Independent reference model of stages 1 and 2, used to predict every answer."""
+"""Independent reference model of stages 1 to 3, used to predict every answer."""
+import bisect
+import copy
+import itertools
+
 import v_versions as vv
 
 
@@ -28,6 +32,9 @@ class Oracle:
         self.advisories = {}
         self.open = {}          # (deployment_id, advisory_id) -> (opened_day, fix_by)
         self.planned = set()
+        self.requires = {}      # (key, version as released) -> [(key, (introduced, fixed))]
+        self.past = {}          # accepted day -> what stood at its end
+        self._remember()
 
     def same_release(self, key, version):
         """The released spelling of this version, or None."""
@@ -46,16 +53,58 @@ class Oracle:
 
     def _accept(self, day, status):
         self.day = day
+        self._remember()
         return status, None
 
+    def _remember(self):
+        rows = {}
+        for (d, a), (opened, fix_by) in self.open.items():
+            dep, adv = self.deployments[d], self.advisories[a]
+            rows[(d, a)] = {"deployment_id": d, "advisory_id": a, "ecosystem": adv["key"][0],
+                            "package": adv["key"][1], "version": dep["packages"][adv["key"]],
+                            "via": self.via(d)[adv["key"]], "opened_day": opened,
+                            "fix_by": fix_by, "exploited": adv["exploited"] is not None}
+        self.past[self.day] = copy.deepcopy((
+            rows, {d: self._record(d) for d in self.deployments},
+            {a: adv["severity"] for a, adv in self.advisories.items()}))
+
+    def _at(self, as_of):
+        days = sorted(self.past)
+        return self.past[days[bisect.bisect_right(days, as_of) - 1]]
+
+    def requirements(self, key, version):
+        """What the release that `version` is the same version as requires."""
+        return self.requires.get((key, self.same_release(key, version)), [])
+
+    def via(self, d):
+        """Package -> the names of the top-level packages that reach it (§ "Top-level packages")."""
+        running = self.deployments[d]["packages"]
+        edges = {k: [q for q, _ in self.requirements(k, v) if q in running]
+                 for k, v in running.items()}
+        required = {q for found in edges.values() for q in found}
+        out = {k: set() for k in running}
+        for top in running:
+            if top in required:
+                continue
+            todo, seen = [top], {top}
+            while todo:
+                k = todo.pop()
+                out[k].add(top[1])
+                for q in edges[k]:
+                    if q not in seen:
+                        seen.add(q)
+                        todo.append(q)
+        return {k: sorted(names) for k, names in out.items()}
+
     # Each mutator returns (status, error code).
-    def release(self, package, version, day):
+    def release(self, package, version, day, requires=()):
         key = key_of(package)
         if day < self.day:
             return 409, "stale_time"
         if self.same_release(key, version) is not None:
             return 409, "already_released"
         self.releases.setdefault(key, []).append(version)
+        self.requires[(key, version)] = [((key[0], name), (a, b)) for name, a, b in requires]
         return self._accept(day, 201)
 
     def yank(self, package, version, day):
@@ -138,9 +187,26 @@ class Oracle:
         return [v for v in self.releases[key]
                 if (key, v) not in self.yanked and vv.compare(key[0], v, running) > 0]
 
+    def broken(self, d, moves):
+        """Rule 3's third sentence: a requirement of or on a moved package that does not hold
+        once `moves` ({key: version}) are carried out together on `d`; None when all hold."""
+        running = {**self.deployments[d]["packages"], **moves}
+        for k, v in running.items():
+            for q, wanted in self.requirements(k, v):
+                if (k in moves or q in moves) and not (
+                        q in running and inside(q[0], running[q], [wanted])):
+                    return k, v, q, wanted
+        return None
+
+    @staticmethod
+    def cost(pairs):
+        """Slots for [(key, version as released)]."""
+        return (sum(k[0] == "plain" for k, _ in pairs)
+                + len({(k, v) for k, v in pairs if k[0] != "plain"}))
+
     def check_plan(self, day, slots, upgrades):
-        """Rules 3 and 4 of section 1 as stage 2 changes them."""
-        used, groups, plain = set(), [], 0
+        """Rules 3 and 4 as stage 3 has them; rule 4 by trying every set of one deployment."""
+        moves, pairs = {}, []
         for u in upgrades:
             d, key, version = u["deployment_id"], (u["ecosystem"], u["package"]), u["version"]
             dep = self.deployments[d]
@@ -152,56 +218,67 @@ class Oracle:
             assert version == released, f"{u}: not written as released ({released}), D-16"
             assert (key, released) not in self.yanked, f"{u}: yanked"
             assert vv.compare(key[0], version, dep["packages"][key]) > 0, f"{u}: not newer"
-            assert (d, key) not in used, f"{u}: second upgrade of this pair"
-            used.add((d, key))
-            if key[0] == "plain":
-                plain += 1
-            elif (key, released) not in groups:
-                groups.append((key, released))
-        cost = plain + len(groups)
-        assert cost <= slots, f"{cost} slots used of {slots}"
-        if cost < slots:
+            assert key not in moves.setdefault(d, {}), f"{u}: second upgrade of this pair"
+            moves[d][key] = released
+            pairs.append((key, released))
+        for d, moved in moves.items():
+            broken = self.broken(d, moved)
+            assert broken is None, f"rule 3: {d} upgrades {moved} leave {broken}"
+        used = self.cost(pairs)
+        assert used <= slots, f"{used} slots used of {slots}"
+        if used < slots:
             for d, a in self.open:
-                dep, adv = self.deployments[d], self.advisories[a]
-                key = adv["key"]
-                if day % 7 not in dep["windows"] or self.frozen(d, day) or (d, key) in used:
-                    continue
-                better = [v for v in self.targets(key, dep["packages"][key])
-                          if not inside(key[0], v, adv["ranges"])]
-                assert not better, (f"rule 4: {cost}/{slots} used but {d} {key} "
-                                    f"could close {a} with {better}")
+                extra = self.closing_set(d, a, day, moves.get(d, {}), pairs, slots)
+                assert extra is None, (f"rule 4: {used}/{slots} used but {d} could add {extra} "
+                                       f"to close {a}; plan has {moves.get(d, {})}")
+
+    def closing_set(self, d, a, day, moved, pairs, slots):
+        """A set of upgrades of `d` that rule 3 lets join the plan and that closes `a`, by
+        exhaustion; None if there is none."""
+        dep, adv = self.deployments[d], self.advisories[a]
+        key = adv["key"]
+        if day % 7 not in dep["windows"] or self.frozen(d, day) or key in moved:
+            return None
+        closers = [v for v in self.targets(key, dep["packages"][key])
+                   if not inside(key[0], v, adv["ranges"])]
+        if not closers:
+            return None
+        others = [k for k in dep["packages"] if k != key and k not in moved and k in self.releases]
+        options = [[None, *self.targets(k, dep["packages"][k])] for k in others]
+        for first in closers:
+            for choice in itertools.product(*options):
+                extra = {key: first, **{k: v for k, v in zip(others, choice) if v is not None}}
+                if (self.cost(pairs + list(extra.items())) <= slots
+                        and self.broken(d, {**moved, **extra}) is None):
+                    return extra
+        return None
 
     # -- expected reads ----------------------------------------------------
-    def exposure_list(self, team=None, ecosystem=None):
-        out = []
-        for (d, a), (opened, fix_by) in sorted(self.open.items()):
-            dep, adv = self.deployments[d], self.advisories[a]
-            if team is not None and dep["team"] != team:
-                continue
-            if ecosystem is not None and adv["key"][0] != ecosystem:
-                continue
-            out.append({"deployment_id": d, "advisory_id": a, "ecosystem": adv["key"][0],
-                        "package": adv["key"][1], "version": dep["packages"][adv["key"]],
-                        "opened_day": opened, "fix_by": fix_by,
-                        "exploited": adv["exploited"] is not None, "overdue": self.day > fix_by})
-        return out
+    def exposure_list(self, team=None, ecosystem=None, as_of=None):
+        day = self.day if as_of is None else as_of
+        rows, records, _ = self._at(day)
+        return [{**row, "overdue": day > row["fix_by"]} for (d, _), row in sorted(rows.items())
+                if (team is None or records[d]["team_id"] == team)
+                and (ecosystem is None or row["ecosystem"] == ecosystem)]
 
-    def summary(self):
-        risk = 0
-        for (d, a), (_, fix_by) in self.open.items():
-            adv = self.advisories[a]
-            risk += (self.deployments[d]["crit"] * adv["severity"]
-                     * (10 if adv["exploited"] is not None else 1)
-                     * (5 if self.day > fix_by else 1))
-        rows = self.exposure_list()
-        return {"day": self.day, "open_exposures": len(rows),
+    def summary(self, as_of=None):
+        day = self.day if as_of is None else as_of
+        _, records, severity = self._at(day)
+        rows = self.exposure_list(as_of=day)
+        return {"day": day, "open_exposures": len(rows),
                 "overdue": sum(r["overdue"] for r in rows),
-                "exploited_open": sum(r["exploited"] for r in rows), "risk": risk}
+                "exploited_open": sum(r["exploited"] for r in rows),
+                "risk": sum(records[r["deployment_id"]]["criticality"] * severity[r["advisory_id"]]
+                            * (10 if r["exploited"] else 1) * (5 if r["overdue"] else 1)
+                            for r in rows)}
 
-    def deployment(self, d):
+    def _record(self, d):
         dep = self.deployments[d]
         return {"deployment_id": d, "team_id": dep["team"], "criticality": dep["crit"],
                 "windows": dep["windows"],
                 "packages": [{"ecosystem": e, "package": p, "version": v}
                              for (e, p), v in sorted(dep["packages"].items())],
                 "last_scan_day": dep["last_scan"]}
+
+    def deployment(self, d, as_of=None):
+        return self._record(d) if as_of is None else self._at(as_of)[1][d]

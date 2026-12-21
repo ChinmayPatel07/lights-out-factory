@@ -17,6 +17,10 @@ def named(package):
     return {"ecosystem": ecosystem, "package": name} if ecosystem else {"package": name}
 
 
+def required(requires):
+    return [{"package": name, "range": {"introduced": a, "fixed": b}} for name, a, b in requires]
+
+
 class Reply:
     def __init__(self, status, raw, elapsed):
         self.status, self.raw, self.elapsed = status, raw, elapsed
@@ -99,10 +103,13 @@ class Api:
         assert r.status == 204, r
         return body
 
-    def release(self, package, version, day=0, **kw):
-        """`package` is "name" (ecosystem omitted) or "ecosystem/name", here and below."""
-        return self.post("/releases", {**named(package), "version": version, "day": day},
-                         **{"token": FEED, **kw})
+    def release(self, package, version, day=0, requires=None, **kw):
+        """`package` is "name" (ecosystem omitted) or "ecosystem/name", here and below.
+        `requires` is [(package name, introduced, fixed)]."""
+        body = {**named(package), "version": version, "day": day}
+        if requires is not None:
+            body["requires"] = required(requires)
+        return self.post("/releases", body, **{"token": FEED, **kw})
 
     def advisory(self, advisory_id, package, ranges, severity=75, likelihood=100, day=0, **kw):
         body = {"advisory_id": advisory_id, **named(package),

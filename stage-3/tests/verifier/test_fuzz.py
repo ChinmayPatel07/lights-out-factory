@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from v_client import FEED, OPS, SCANNER, named
+from v_client import FEED, OPS, SCANNER, named, required
 from v_oracle import Oracle, key_of
 
 # Small pools rich in equal versions written differently.
@@ -41,6 +41,18 @@ def rand_ranges(rng, package):
     return out
 
 
+def rand_requires(rng, package):
+    """Up to three requirements on other packages of the same ecosystem: [(name, a, b)]."""
+    ecosystem, name = key_of(package)
+    peers = sorted({key_of(p)[1] for p in PACKAGES if key_of(p)[0] == ecosystem} - {name})
+    out = []
+    if peers and rng.random() < .5:
+        for dep in rng.sample(peers, rng.randrange(1, len(peers) + 1)):
+            (a, b), = rand_ranges(rng, f"{ecosystem}/{dep}")[:1]
+            out.append((dep, a, b))
+    return out
+
+
 def rand_op(rng, o):
     """Return (kind, args) for one state changing request."""
     day = o.day + rng.choice([0, 0, 0, 0, 1, 1, 2, 3, 5, 8, 31, 95])
@@ -51,7 +63,7 @@ def rand_op(rng, o):
         [22, 14, 6, 30, 7, 22, 7, 8])[0]
     if kind == "release":
         package = rng.choice(PACKAGES)
-        return kind, (package, rng.choice(versions(package)), day)
+        return kind, (package, rng.choice(versions(package)), day, rand_requires(rng, package))
     if kind == "yank":
         package = rng.choice(PACKAGES)
         return kind, (package, rng.choice(versions(package)), day)
@@ -95,9 +107,15 @@ def rand_op(rng, o):
 
 
 def request(kind, args):
-    if kind in ("release", "yank"):
+    if kind == "release":
+        package, version, day, requires = args
+        body = {**named(package), "version": version, "day": day}
+        if requires:
+            body["requires"] = required(requires)
+        return "/releases", FEED, body
+    if kind == "yank":
         package, version, day = args
-        return f"/{kind}s", FEED, {**named(package), "version": version, "day": day}
+        return "/yanks", FEED, {**named(package), "version": version, "day": day}
     if kind == "freeze":
         deployment, start, until, day, team = args
         return "/freezes", f"tok-{team}" if team else OPS, {
@@ -128,7 +146,8 @@ def check_answer(o, kind, args, r, note):
     if kind == "release" and r.status == 201:
         ecosystem, name = key_of(args[0])
         assert r.body == {"release": {"ecosystem": ecosystem, "package": name,
-                                      "version": args[1], "day": args[2]}}, (note, r)
+                                      "version": args[1], "day": args[2],
+                                      "requires": required(args[3])}}, (note, r)
     if kind == "yank" and r.status == 200:
         ecosystem, name = key_of(args[0])
         released = o.same_release((ecosystem, name), args[1])
@@ -158,6 +177,24 @@ def check_state(api, o, rng):
     assert r.status == 200 and r.body == {"deployment": o.deployment(d)}, (r, o.deployment(d))
     one = api.exposures(deployment_id=d, ecosystem=ecosystem)
     assert one == [e for e in o.exposure_list(ecosystem=ecosystem) if e["deployment_id"] == d]
+    check_past(api, o, rng, d, ecosystem)
+
+
+def check_past(api, o, rng, d, ecosystem):
+    """The fleet as it stood at the end of an earlier day."""
+    day = rng.choice([0, o.day, rng.randrange(o.day + 1), rng.choice(sorted(o.past)),
+                      max(0, rng.choice(sorted(o.past)) - 1)])
+    assert api.exposures(as_of=day, limit=rng.choice([1, 3, 500])) == o.exposure_list(as_of=day), day
+    assert api.exposures(token="tok-t1", as_of=day, ecosystem=ecosystem) \
+        == o.exposure_list("t1", ecosystem, day), day
+    r = api.get(f"/summary?as_of={day}")
+    assert r.status == 200 and r.body == o.summary(day), (day, r, o.summary(day))
+    r = api.get(f"/deployments/{d}?as_of={day}")
+    assert r.status == 200 and r.body == {"deployment": o.deployment(d, day)}, \
+        (day, r, o.deployment(d, day))
+    for bad in (o.day + 1, -1):
+        r = api.get(f"/summary?as_of={bad}")
+        assert (r.status, r.code) == (422, "validation_failed"), (bad, o.day, r)
 
 
 def fleet_of(rng):

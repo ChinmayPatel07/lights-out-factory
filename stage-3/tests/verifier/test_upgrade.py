@@ -50,8 +50,12 @@ def plain(rows):
     return [{**row, "ecosystem": "plain"} for row in rows]
 
 
+def with_via(rows):
+    return [{**row, "via": [row["package"]]} for row in plain(rows)]
+
+
 def check_continues(api, log, exposures, summary):
-    assert api.exposures() == plain(exposures)
+    assert api.exposures() == with_via(exposures)
     assert api.summary() == summary
     deployment = api.get("/deployments/d1").body["deployment"]
     assert deployment["packages"] == [{"ecosystem": "plain", "package": "p", "version": "1.0.0"}]
