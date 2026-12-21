@@ -41,7 +41,7 @@ def test_missing_or_unknown_token_is_401(method, path, body, allowed):
 @pytest.mark.parametrize("method,path,body,allowed", ENDPOINTS, ids=IDS)
 def test_permission_matrix(method, path, body, allowed):
     seed()
-    for token in (FEED, SCANNER, OPS, T1, T2):
+    for token in (FEED, SCANNER, T1, T2, OPS):  # ops last: it rotates t1's token
         response = call(method, path, token, body)
         if token in allowed:
             assert response.status in (200, 201, 409), (token, response)
