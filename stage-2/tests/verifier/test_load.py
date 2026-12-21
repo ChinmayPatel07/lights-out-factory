@@ -1,5 +1,6 @@
 """Full data volume under the stated limits, 50 requests in flight, every one timed."""
 import json
+import os
 import random
 from concurrent.futures import ThreadPoolExecutor
 
@@ -139,3 +140,42 @@ def test_a_whole_quarter_of_large_plans_at_volume(image):
         assert_fast([exported], "export after 180 plans")
     finally:
         box.remove()
+
+
+def test_importing_a_whole_stage_1_quarter_at_volume(image):
+    """A full stage 1 quarter (180 plans of 1,000 slots) imports within the import limit."""
+    name = os.environ.get("STAGE1_IMAGE")
+    if not name:
+        pytest.skip("needs STAGE1_IMAGE")
+    old, new = Container(name), Container(image)
+    try:
+        old.api.reset(teams=TEAMS, deployments=FLEET)
+        rng = random.Random(1)
+        names = [f"pkg-{i:03}" for i in range(100)]
+        together(lambda r: old.api.release(*r),
+                 [(p, f"1.{i}.0") for p in names for i in range(30)])
+        together(lambda a: old.api.advisory(*a),
+                 [(f"ADV-{i:03}", names[i % 100], [(None, "1.29.0")], rng.randrange(101),
+                   rng.randrange(1001)) for i in range(600)])
+        together(lambda s: old.api.scan(*s),
+                 [(d, {p: f"1.{rng.randrange(5)}.0" for p in rng.sample(names, 30)})
+                  for d, *_ in FLEET])
+        for day in range(1, 181):
+            assert old.api.plan(day, 1000, key=f"day{day}", timeout=60).status == 201
+        seen = old.api.summary()
+        first = old.api.plan(1, 1000, key="day1", timeout=60)
+        document = old.api.get("/_test/export", token=None, timeout=60)
+        imported = new.api.call("POST", "/_test/import", raw=document.raw, timeout=60)
+        print(f"stage 1 export: {len(document.raw)} bytes, {document.elapsed:.2f}s to write")
+        assert imported.status == 204, imported
+        assert_fast([imported], "stage 1 import", limit=10.0)
+        assert new.api.summary() == seen
+        again = new.api.plan(1, 1000, key="day1", timeout=60)
+        assert (again.status, again.raw) == (first.status, first.raw)
+        exported = new.api.get("/_test/export", token=None, timeout=60)
+        assert_fast([exported], "stage 2 export of it")
+        new.restart_hard()
+        assert new.api.summary() == seen
+    finally:
+        old.remove()
+        new.remove()
