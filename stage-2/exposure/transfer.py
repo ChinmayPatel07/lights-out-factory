@@ -62,7 +62,9 @@ def import_lines(document: object) -> list[str]:
         data = b"".join(line.encode("utf-8") + b"\n" for line in lines)
     elif document["format"] == FORMAT and set(document) == {"format", "journal", "digest"}:
         data = _decompress(document["journal"])
-        lines = data.decode("utf-8").split("\n")[:-1] if data.endswith(b"\n") else None
+        # Each line ends in a newline; a never-reset service has an empty journal and no lines.
+        lines = data.decode("utf-8").split("\n")[:-1] if data.endswith(b"\n") or not data \
+            else None
     else:
         raise invalid("not an export document of this service")
     digest = document["digest"]

@@ -85,6 +85,13 @@ def test_export_imports_into_another_service_and_repeats_answers(tmp_path):
     assert target.handle(Request("GET", "/_test/export", "", {}, b"")).body == document
 
 
+def test_export_of_a_never_reset_service_imports(tmp_path):
+    service = Service(str(tmp_path / "journal.jsonl"))
+    document = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
+    assert service.handle(Request("POST", "/_test/import", "", {}, document)).status == 204
+    assert service.handle(Request("GET", "/_test/export", "", {}, b"")).body == document
+
+
 def test_export_is_compressed_journal(tmp_path):
     path = tmp_path / "journal.jsonl"
     service = Service(str(path))
