@@ -12,7 +12,7 @@ A five-seat Band Desktop factory (lead, builder, designer, optimizer, verifier) 
 | 1 | `stage-1/` | Accepted by the verifier; harness `claimed stage: 1` in host and isolated mode | Four defects the checker passed were caught in review and fixed |
 | 2 | `stage-2/` | Accepted by the verifier; harness `claimed stage: 2`; dashboard checked at 1280 and 360 px | Known limit D-17: 50 plans at the largest test shape took 1.19 s |
 | 3 | `stage-3/` | Accepted at `3214bb2`: 72 of 72 checklist items; harness `claimed stage: 3` in host and isolated mode | 363 verifier, 154 contract and 136 builder tests; import 7.63 s (limit 10 s) |
-| 4 | not submitted | Run stopped at 10:38 AM ET before the verifier's verdict | Two load tests still failed (import 14.3 s, one mix 1.05 s); the unfinished folder was removed in its own commit |
+| 4 | `stage-4/` | Harness `claimed stage: 4` on the shipped checks (host mode); run stopped at 10:38 AM ET before the verifier's verdict | Not accepted by our verifier. Its load test still failed two cases (import 14.3 s against 10 s; one reads mix 1.05 s against 1 s). Planner −67% loss vs the starting policy, −73% on held-out seeds |
 
 Planner quality, loss against the specification's starting policy on the same seeds (lower is better): stage 1 −56.7% (−52.6% on seeds never used for tuning); stage 3 −64% to −87% by profile on the verifier's own runs. Details in `stage-N/docs/OPTIMIZATION.md`.
 
