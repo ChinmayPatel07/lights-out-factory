@@ -278,6 +278,28 @@ class Rules:
                         return True
         return False
 
+    def violates_with(self, running: Mapping, moved: Mapping[Package, VersionKey],
+                      package: Package, version: VersionKey) -> bool:
+        """`violates(running, {**moved, package: version})` for a `moved` that does not violate
+        and does not move `package`: only what a requirement of or on `package` reaches is
+        looked at, not every move again."""
+        for q, bounds in self.info(package).of(version).items():
+            there = version if q == package else moved.get(q, running.get(q))
+            if there is None or not bounds.contains(there):
+                return True
+        for user in self.backward.get(package, ()):
+            if user == package:
+                continue            # its own requirements are read above, at `version`
+            if user in moved:
+                bounds = self.info(user).of(moved[user]).get(package)
+            elif user in running:
+                bounds = self.info(user).of(running[user]).get(package)
+            else:
+                continue
+            if bounds is not None and not bounds.contains(version):
+                return True
+        return False
+
     # ---- the search ------------------------------------------------------------------------
 
     def closing(self, running: Mapping, fixed: Mapping[Package, VersionKey], target: Package,

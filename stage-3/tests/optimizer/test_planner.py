@@ -15,6 +15,7 @@ from types import MappingProxyType
 from exposure import planner
 from exposure.model import (Advisory, Deployment, Exposure, PlanInput, Range, Requirement,
                             shares_slots)
+from exposure.requires import Rules
 
 FIX_DAYS = ((90, 7), (70, 30), (40, 90), (0, 180))
 POOL = [("plain", "a"), ("plain", "b"), ("plain", "c"), ("wren", "a"), ("wren", "b"),
@@ -146,14 +147,26 @@ class World:
         else:       # a new day, or the same one, with nothing else happening
             self.day += rng.choice((0, 1, 1, 7))
 
-    def input(self, slots, shuffle=None):
+    def input(self, slots, shuffle=None, reuse=False):
+        """The state as a PlanInput. With `reuse`, a deployment that has not changed since the
+        last one is the very same object, as the service hands it over."""
         def ordered(items):
             items = list(items)
             if shuffle:
                 shuffle.shuffle(items)
             return items
-        deployments = {d: Deployment(d, row[0], row[1], dict(ordered(row[2].items())))
-                       for d, row in ordered(self.deployments.items())}
+        if reuse:
+            made = self.__dict__.setdefault("made", {})
+            deployments = {}
+            for d, row in self.deployments.items():
+                found = made.get(d)
+                if (found is None or found.criticality != row[0] or found.windows != row[1]
+                        or found.packages != row[2]):
+                    found = made[d] = Deployment(d, row[0], row[1], dict(row[2]))
+                deployments[d] = found
+        else:
+            deployments = {d: Deployment(d, row[0], row[1], dict(ordered(row[2].items())))
+                           for d, row in ordered(self.deployments.items())}
         releases = {p: tuple((v,) for v in vs if v not in self.yanked[p])
                     for p, vs in ordered(self.releases.items())}
         advisories = dict(ordered(self.advisories.items()))
@@ -261,6 +274,55 @@ def test_a_warm_memo_plans_what_a_cold_one_does():
         check(inp, warm)
 
 
+def test_a_warm_memo_plans_what_a_cold_one_does_when_the_deployments_are_the_same_objects():
+    """As the service plans: a deployment that has not changed is the object it was before, and
+    what the memo kept of its moves (the ones dropped to keep rule 3, the ones brought along)
+    is read again for it."""
+    rng = random.Random(12)
+    memo, world = planner.Memo(), World(random.Random(2))
+    kept = planner.STATS["along_kept"]
+    for step in range(600):
+        if step % 100 == 0:
+            world, memo = World(random.Random(rng.getrandbits(64)), dense=step % 200 == 0), planner.Memo()
+        world.change()
+        inp = world.input(rng.choice((1, 2, 3, 8, 1000)), reuse=True)
+        warm = planner.plan(inp, memo)
+        assert warm == planner.plan(inp), f"step {step}"
+        check(inp, warm)
+    assert planner.STATS["along_kept"] > kept, "no deployment was read from the memo"
+
+
+def test_a_move_is_checked_against_the_rules_without_looking_at_the_others_again():
+    """`violates_with(running, moved, package, version)` is `violates` of the moves and one more,
+    for moves that rule 3 allows."""
+    rng = random.Random(23)
+    agreed = {True: 0, False: 0}
+    for case in range(120):
+        world = World(random.Random(rng.getrandbits(64)), dense=case % 2 == 0)
+        inp = world.input(1000)
+        rules = Rules()
+        rules.sync(inp.releases, inp.requirements)
+        for deployment in inp.deployments.values():
+            running = deployment.packages
+            for _ in range(12):
+                moved = {}
+                for package in rng.sample(sorted(running), rng.randint(0, len(running))):
+                    newer = [v for v in inp.releases.get(package, ()) if v > running[package]]
+                    if newer:
+                        moved[package] = rng.choice(newer)
+                if rules.violates(running, moved):
+                    continue
+                for package in running:
+                    if package in moved:
+                        continue
+                    for version in inp.releases.get(package, ()):
+                        exact = rules.violates(running, {**moved, package: version})
+                        assert rules.violates_with(running, moved, package, version) == exact, (
+                            running, moved, package, version)
+                        agreed[exact] += 1
+    assert all(agreed.values()), agreed      # both answers came up
+
+
 V = lambda n: (n,)      # noqa: E731
 
 
@@ -279,6 +341,50 @@ def _state(packages, requirements, advisories, deployments, slots, day=5):
     return PlanInput(day, slots, MappingProxyType(running), MappingProxyType(packages),
                      MappingProxyType(advisories), MappingProxyType(held), frozenset(),
                      MappingProxyType(requirements))
+
+
+def test_what_is_dropped_to_keep_rule_3_is_the_same_when_the_memo_is_warm():
+    """Two upgrades of one deployment that are each allowed alone, not together: the one chosen
+    last goes. Planned again on the same deployment with other slots (so the plan is made afresh),
+    the memo has what went, and the plan is the same."""
+    p, q = ("plain", "p"), ("plain", "q")
+    packages = {p: (V(1), V(2)), q: (V(1), V(2), V(3))}
+    requirements = {p: {V(2): (Requirement(q, Range(None, V(2))),)}, q: {}}
+    advisories = {"P": Advisory("P", p, (Range(None, V(2)),), 90, 600, 0, None),
+                  "Q": Advisory("Q", q, (Range(None, V(3)),), 50, 300, 0, None)}
+    inp = _state(packages, requirements, advisories, {"d": (3, {p: V(1), q: V(1)})}, slots=5)
+    memo, kept = planner.Memo(), planner.STATS["settled_kept"]
+    first = planner.plan(inp, memo)
+    assert {(u.package, u.version) for u in first} == {(p, V(2))}, first
+    for slots in (6, 7, 5):
+        again = replace(inp, slots=slots)
+        assert planner.plan(again, memo) == planner.plan(again) == first
+        check(again, first)
+    assert planner.STATS["settled_kept"] == kept + 3, "the memo was not read"
+
+
+def test_what_a_deployment_brings_along_is_the_same_when_the_memo_is_warm():
+    """One deployment is exposed and takes the clear release of a shared package; two others run
+    the clear release before it and take it too, at no slot, but the one whose api needs the
+    older one. Planned again on the same deployments with other slots, the memo has what each
+    brought along, and the plan is the same."""
+    lib, api = ("wren", "lib"), ("wren", "api")
+    packages = {lib: (V(1), V(2), V(3)), api: (V(1), V(2))}
+    requirements = {lib: {}, api: {V(1): (Requirement(lib, Range(None, V(3))),),
+                                   V(2): (Requirement(lib, Range(V(2), None)),)}}
+    advisories = {"L": Advisory("L", lib, (Range(None, V(2)),), 90, 900, 0, None)}
+    deployments = {"d0": (3, {lib: V(1)}), "d1": (3, {lib: V(2), api: V(2)}),
+                   "d2": (3, {lib: V(2), api: V(1)})}
+    inp = _state(packages, requirements, advisories, deployments, slots=3)
+    memo, kept = planner.Memo(), planner.STATS["along_kept"]
+    first = planner.plan(inp, memo)
+    assert {(u.deployment_id, u.package, u.version) for u in first} == {
+        ("d0", lib, V(3)), ("d1", lib, V(3))}, first
+    for slots in (4, 3, 5):
+        again = replace(inp, slots=slots)
+        assert planner.plan(again, memo) == planner.plan(again) == first
+        check(again, first)
+    assert planner.STATS["along_kept"] == kept + 2 * 3, "the memo was not read"
 
 
 def test_a_pair_that_needs_its_dependent_gets_both_upgrades():

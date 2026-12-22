@@ -82,9 +82,11 @@ MOVES = 5           # most upgrades in a set looked at
 
 Exposed = tuple[tuple[str, int], ...]       # a pair's open (advisory id, fix-by day), sorted
 
-STATS = {"searches": 0, "short": 0, "binding": 0, "sets": 0, "bought": 0, "bundled": 0}
+STATS = {"searches": 0, "short": 0, "binding": 0, "sets": 0, "bought": 0, "bundled": 0,
+         "settled": 0, "settled_kept": 0, "along": 0, "along_kept": 0}
 # for benchmarks: searches begun, plans that ran out, plans whose picks used every slot, those
-# among them that bought sets, the sets bought, and those that serve more than one deployment
+# among them that bought sets, the sets bought, and those that serve more than one deployment;
+# deployments whose moves were settled or brought along, and how many of them as the plan before
 
 
 class Scores:
@@ -467,6 +469,10 @@ class Memo:
         # (inputs, plan) of the latest plan, and of the latest made for each weekday.
         self.latest: tuple[list, list[Upgrade]] | None = None
         self.plans: dict[int, tuple[list, list[Upgrade]]] = {}
+        # Per deployment, what `_settle` and `_bring_along` made of its moves the last time (see
+        # there): each is read only for the same deployment, rules and moves.
+        self.settled: dict[str, tuple] = {}
+        self.along: dict[str, tuple] = {}
 
 
 class Offer:
@@ -1052,17 +1058,35 @@ def _settle(inp: PlanInput, memo: Memo, draft: Draft) -> None:
         if len(moved) < 2 or not any(q in moved for p in moved for q in rules.near(p)):
             continue
         running = inp.deployments[deployment_id].packages
-        if not rules.violates(running, moved):
-            continue
-        for package in [p for (d, p) in reversed(draft.upgrades) if d == deployment_id]:
+        key = tuple(moved.items())
+        found = memo.settled.get(deployment_id)
+        STATS["settled"] += 1
+        if found is not None and (found[0] is running or found[0] == running) \
+                and found[1] == rules.stamp and found[2] == key:
+            drops = found[3]
+            STATS["settled_kept"] += 1
+        else:
+            # Which upgrades go depends on the deployment, the rules and its moves, so another
+            # plan with the same moves drops the same ones.
+            drops, left = [], dict(moved)
+            if rules.violates(running, left):
+                # Its upgrades in the plan are in the order of its moves.
+                for package, _ in reversed(key):
+                    del left[package]
+                    drops.append(package)
+                    if not rules.violates(running, left):
+                        break
+            drops = tuple(drops)
+            memo.settled[deployment_id] = running, rules.stamp, key, drops
+        for package in drops:
             draft.drop(deployment_id, package)
-            if not rules.violates(running, moved):
-                break
 
 
 def _bring_along(inp: PlanInput, memo: Memo, draft: Draft) -> None:
     """Upgrades that cost no slot: a deployment that runs an older version of a shared package
-    whose clear release is bought moves to it too, where rule 3 allows."""
+    whose clear release is bought moves to it too, where rule 3 allows. Each deployment is looked
+    at on its own: what it takes depends on the releases that are clear for it, what the plan
+    already moves of it, and the rules, so a plan like the one before it takes the same."""
     rules = memo.rules
     clear = {}
     for package, versions in draft.releases.items():
@@ -1076,21 +1100,62 @@ def _bring_along(inp: PlanInput, memo: Memo, draft: Draft) -> None:
     if not clear:
         return
     runs, weekday = _index(inp, memo), inp.day % 7
+    behind: dict[str, list[tuple[Package, VersionKey]]] = {}   # deployment -> what is clear for it
     for package in sorted(clear):
-        behind = runs.get(package)
-        if not behind:
+        running = runs.get(package)
+        if not running:
             continue
         version = draft.catalogs[package].version(clear[package])
-        tied = bool(rules.near(package))
-        for deployment_id in sorted(behind):
-            if behind[deployment_id] < version and deployment_id not in inp.frozen:
-                deployment = inp.deployments[deployment_id]
-                moved = draft.moves.get(deployment_id)
-                if weekday not in deployment.windows or (moved and package in moved):
-                    continue
-                if tied and rules.violates(deployment.packages, {**(moved or {}), package: version}):
-                    continue
-                draft.add(deployment_id, package, version)
+        for deployment_id, at in running.items():
+            if at < version:
+                behind.setdefault(deployment_id, []).append((package, version))
+    along: list[tuple[Package, str, VersionKey]] = []
+    for deployment_id, wanted in behind.items():
+        if deployment_id in inp.frozen:
+            continue
+        deployment = inp.deployments[deployment_id]
+        if weekday not in deployment.windows:
+            continue
+        moved = draft.moves.get(deployment_id)
+        if moved:
+            wanted = [(p, v) for p, v in wanted if p not in moved]
+            items = tuple(moved.items())
+        else:
+            items = ()
+        if not wanted:
+            continue
+        key = tuple(wanted), items
+        found = memo.along.get(deployment_id)
+        running = deployment.packages
+        same = found is not None and (found[0] is running or found[0] == running) \
+            and found[1] == rules.stamp
+        STATS["along"] += 1
+        if same and found[2] == key:
+            made = found[3]
+            STATS["along_kept"] += 1
+        else:
+            there = dict(moved or ())
+            # What the moves are, as one set rule 3 allows (`_settle` leaves them so, and
+            # `violates_with` is for those that are), is the same while they are.
+            start = found[4] if same and found[2][1] == items else not rules.violates(running, there)
+            sound, made = start, []
+            for package, version in wanted:
+                if rules.near(package):
+                    if sound:
+                        if rules.violates_with(running, there, package, version):
+                            continue
+                    elif rules.violates(running, {**there, package: version}):
+                        continue
+                    else:
+                        sound = True
+                there[package] = version
+                made.append((package, version))
+            made = tuple(made)
+            memo.along[deployment_id] = running, rules.stamp, key, made, start
+        along.extend((package, deployment_id, version) for package, version in made)
+    along.sort()        # by package, then deployment: the order they are added in
+    for package, deployment_id, version in along:
+        draft.add(deployment_id, package, version)
 
 
 def _fill(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) -> None:

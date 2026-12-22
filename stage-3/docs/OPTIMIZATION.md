@@ -228,6 +228,48 @@ busier machine: c0708a5 heron-trios 0.945 / 1.257, wren-knots 1.299 / 1.220; dfa
 with the prewarm) heron-trios 0.908 / 1.164, wren-knots 0.881 / 0.885. The same image gives
 runs 10-20% apart, so a case under 1.0 s by less than that is not yet safe.
 
+### The churned fleet, reads of the past between plans (v2.3)
+
+The verifier's `test_reads_of_the_past_at_volume` (fixture `churned`, `tests/verifier/test_load.py`)
+plans on a fleet that has churned for a quarter: 300 deployments, 99 packages, 600 advisories,
+29,252 open exposures, 1,000 slots. Every plan spends all of them (4,050-4,250 upgrades), and
+every plan is made fresh (a new day, and from day 25 of a ramp every fleet is scored afresh), so
+the slowest answer is the sum of the plans in flight. The 150 requests are a plan every third,
+for day 180 + i, 50 at once. Planner alone on that input (one memo, as after the service's
+prewarm: a plan for day 179, then days 180, 183, ... 327), ms:
+
+| | 50 plans, sum | mean | slowest | first | upgrades |
+|---|---|---|---|---|---|
+| v2.2 (ed1bd58) | 3,263 | 65.3 | 92.6 | 81.8 | 4,048-4,245 |
+| v2.3 (cut A, below) | 2,024 | 40.5 | 68.8 | 52.3 | the same plans |
+
+Where a plan's time went at v2.2 (ms per plan over plans 8-27, each phase timed by wrapping the
+function; the same plans at v2.3 in brackets): the plan 71.7 (42.0); the draft 61.4 (32.9) of
+which `_bring_along` 30.0 (5.3), `_choose` (twice) 11.7 (10.9), `_sets` 5.9 (5.4), `_fill` 5.4
+(4.9), `_settle` 3.1 (1.9), `_market` 2.1 (1.7); refresh of the fleets whose weights changed
+9.8 (8.8). In the days around the ramp (plans 22-29) the refresh takes 19 ms, 155 fleets a plan.
+
+**Cut A (kept; a plan is exactly the same as before).** `_bring_along` took 3,368 calls of
+`Rules.violates` a plan, each over every upgrade of the deployment, to see whether one more
+package could join the others. Now (1) `Rules.violates_with(running, moved, package, version)`
+looks only at what a requirement of or on `package` reaches, for moves that rule 3 allows (the
+deployment's moves are checked once, with the answer kept; if they were not allowed the exact
+`violates` is used); (2) what a deployment takes along is kept with the releases that are clear
+for it, the moves the plan already has of it, and the rules (`memo.along`), and the additions
+are made in the order the loop made them (package, then deployment), so the list is the same;
+(3) what `_settle` drops of a deployment is kept the same way (`memo.settled`), and the upgrades
+it drops from are found from the deployment's moves instead of a scan of every upgrade.
+
+Checked: the 50 plans above equal to v2.2's on every day; the fuzzer with the committed v2.2 as
+reference (every plan equal, rules 3 and 4 by exhaustion, warm memo equal to cold, input order):
+seeds 301, 302 (300 + 800 each), 311 (150 + 400), 321, 322, 323 (400 + 1,500 each); in seeds
+311 and 321-323 `violates_with` was compared with `violates` on each of its 1,355 calls and
+agreed (943 refused the move, 412 allowed it), and in 321-323 the memos were read for 296 of
+1,275 settled and 307 of 1,502 deployments brought along; the two memos and `violates_with` have tests
+(`tests/optimizer`, 147 pass); world_3 losses unchanged to the unit on all 60 quarters (seeds 1-8,
+largest 1-4, 101-108, three profiles), `STATS["short"]` 0; `bench/timing.py` on the four shapes
+unchanged (cold 108-189 ms, a new day 34.9-41.3, after a flag 13.0-22.8).
+
 ## Stage 2's planner (carried over)
 
 Everything below is stage 2's record (world_2, stage-2 starting policy). The rules still hold in
@@ -303,7 +345,7 @@ counting newly opened exposures.
 
 * world_3 raised on any break of rule 3 or 4 on every plan of every quarter above (seeds 1-8,
   largest 1-4, held-out 101-108): none.
-* `tests/builder` + `tests/optimizer`: 141 passed at v2.2.
+* `tests/builder` + `tests/optimizer`: 141 passed at v2.2, 147 at v2.3.
 * A scratch fuzzer on random worlds with requirements: rules 3 and 4 checked by exhaustion over
   every set of one deployment's upgrades, inputs in shuffled order, a plan with a warm memo equal
   to one from nothing. v2.1: seeds 61-64, 12,000 one-off cases and 40,000 slowly changing states
