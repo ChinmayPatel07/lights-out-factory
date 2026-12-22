@@ -105,8 +105,8 @@ def test_since():
     got = ok(post("/advisories/A1/exploited", FEED, {"day": 10, "since": 6}), 200).json()
     assert got["advisory"]["exploited_day"] == 6 and got["advisory"]["published_day"] == 5
     refused(post("/advisories/A1/exploited", FEED, {"day": 11, "since": 1}), 409,
-            "already_exploited")                           # before ... only after already_exploited
-    ok(post("/advisories", FEED, {**ADVISORY, "advisory_id": "A2", "day": 5}), 201)
+            "already_exploited")                           # already_exploited wins over before_publication
+    ok(post("/advisories", FEED, {**ADVISORY, "advisory_id": "A2", "day": 12}), 201)
     got = ok(post("/advisories/A2/exploited", FEED, {"day": 12, "since": 12}), 200).json()
     assert got["advisory"]["exploited_day"] == 12
 
@@ -215,10 +215,11 @@ def test_known_hides_what_arrived_after_the_cut():
     ok(release("2.0.0", day=10), 201)                         # the first request with day > 5
     ok(scan("d1", {"libz": "1.0.0"}, day=5), 200)             # accepted after it, dated day 5
     assert fleet("?as_of=7")["d1"]["opened_day"] == 5
-    assert exposures("?as_of=7&known=5") == []
+    assert exposures("?as_of=7&known=7") == []
     assert len(exposures("?as_of=7&known=10")) == 1
-    assert len(exposures("?as_of=7&known=7")) == 0
-    assert summary("?as_of=7&known=5") == {"day": 7, "open_exposures": 0, "overdue": 0,
+    assert exposures("?as_of=5&known=9") == []
+    assert len(exposures("?as_of=5&known=10")) == 1
+    assert summary("?as_of=7&known=7") == {"day": 7, "open_exposures": 0, "overdue": 0,
                                            "exploited_open": 0, "risk": 0}
     assert summary("?as_of=7&known=10")["risk"] == 3 * 75
     assert exposures("?as_of=7&known=10&deployment_id=d1&limit=1&ecosystem=plain")[0][
@@ -233,8 +234,9 @@ def test_known_sees_amendments_only_up_to_the_cut():
     ok(release("5.0.0", day=3), 201)
     ok(amend(day=9, severity=40), 200)
     assert fleet("?as_of=2&known=2")["d1"]["fix_by"] == 7
-    assert fleet("?as_of=9&known=3")["d1"]["fix_by"] == 7
+    assert fleet("?as_of=3&known=3")["d1"]["fix_by"] == 7
     assert fleet("?as_of=9&known=9")["d1"]["fix_by"] == 90
+    assert fleet("?as_of=3&known=9")["d1"]["fix_by"] == 7
 
 
 # ---- accepted risk ------------------------------------------------------------------------
@@ -304,7 +306,7 @@ def test_an_accepted_exposure_is_not_overdue_and_weighs_nothing():
     assert fleet("?as_of=9")["d1"]["accepted_until"] is None
     assert fleet("?as_of=9")["d1"]["overdue"] is True
     assert summary("?as_of=9")["risk"] == 3 * 95 * 10 * 5
-    ok(release("9.9.9", day=41), 201)
+    ok(release("9.9.8", day=41), 201)
     after = fleet()["d1"]
     assert after["accepted_until"] is None and after["overdue"] is True
     assert fleet("?as_of=40")["d1"]["accepted_until"] == 40
