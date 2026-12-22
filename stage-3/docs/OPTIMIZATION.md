@@ -1,41 +1,88 @@
-# Planner: what it does and what each rule is worth
+# Planner: what it does and what each rule is worth (stage 3)
 
-The planner (`exposure/planner.py`) picks each day's upgrades. The score is the quarter's loss
-(spec §11): every day's weight of the exposures still open once that day's plan is carried out.
-Lower is better. The number to beat is the stage-2 starting policy (spec, "A starting policy"),
-frozen in `bench/baseline.py`.
+The planner (`exposure/planner.py`, with `exposure/requires.py` for requirements) picks each day's
+upgrades. The score is the quarter's loss (spec §11): every day's weight of the exposures still
+open once that day's plan is carried out. Lower is better. The number to beat is the stage-3
+starting policy (spec, "A starting policy"), frozen in `bench/baseline.py`: the §14 walk with
+rule 3 as an allowance, then, when a walk adds nothing, the smallest set of one deployment's
+upgrades that closes some exposure.
 
 ## Reproduce
 
     PY=~/starfield-buildathon-2026/.venv/bin/python      # needs the kickoff checkout (KICKOFF=)
-    nice $PY bench/run.py --seeds 1 2 3 4 5 6 7 8
-    nice $PY bench/run.py --seeds 101 102 103 104 105 106 107 108
+    nice $PY bench/run.py --seeds 1 2 3 4 5 6 7 8                       # all three profiles
+    nice $PY bench/run.py --profile shared --seeds 1 2 3 4 5 6 7 8
     nice $PY bench/run.py --size largest --seeds 1 2 3 4
-    nice $PY bench/timing.py
+    nice $PY bench/timing.py                                            # speed, see below
 
-`bench/sim.py` plays world_2's quarters (four ecosystems, yanks, freezes; imported from the
-checkout) with the planner in place of the service, keeping one memo per quarter as the service
-keeps one per state. world_2 raises on any break of rules 3 or 4, and none did.
+`bench/sim.py` plays world_3's quarters (profiles `standard`, `shared`, `staggered`; imported from
+the checkout) with the planner in place of the service, keeping one memo per quarter as the
+service keeps one per state. world_3 raises on any break of rule 3 or 4, and none did.
 
 "Gap" is the share of the starting policy's loss removed: `(baseline - ours) / baseline`.
 
 ## Result
 
+Revision 53c4a79 (planner v1.1). Seeds 1-8 are the tuning seeds; there are no others yet for
+stage 3 (the fill, the only part tuned, was chosen for speed and exactness, not for loss).
+
 | Quarters | Seeds | Starting policy loss | Planner loss | Gap | Worst seed |
 |---|---|---|---|---|---|
-| default (200 deployments, 90 days) | 1-8 (used for tuning) | 439,177,912 | 164,640,792 | 62.51% | 56.43% |
-| default | 101-108 (not used for tuning) | 419,268,127 | 159,003,866 | 62.08% | 54.99% |
-| largest (300 deployments, 180 days) | 1-4 (not used for tuning) | 607,503,450 | 203,367,866 | 66.52% | 62.24% |
+| standard, default (200 deployments, 90 days) | 1-8 | 1,476,873,621 | 956,581,799 | 35.23% | 25.42% |
+| shared, default | 1-8 | 2,255,089,542 | 1,717,511,160 | 23.84% | 18.08% |
+| staggered, default | 1-8 | 2,170,026,214 | 1,696,358,400 | 21.83% | 15.97% |
+| all three, default | 1-8 | 5,901,989,377 | 4,370,451,359 | 25.95% | |
+| standard, largest (300 deployments, 180 days) | 1-4 | 4,170,970,889 | not run yet | | |
+| shared, largest | 1-4 | 5,115,425,776 | not run yet | | |
+| staggered, largest | 1-4 | 5,103,115,169 | not run yet | | |
 
-Seeds 1-8, one by one:
+## What stage 3 added
 
-| Seed | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
-|---|---|---|---|---|---|---|---|---|
-| Starting policy (millions) | 86.3 | 33.5 | 54.5 | 59.7 | 59.7 | 34.0 | 57.4 | 53.9 |
-| Planner (millions) | 37.6 | 14.1 | 18.9 | 15.7 | 21.2 | 14.1 | 24.1 | 18.8 |
-| Gap | 56.4% | 58.0% | 65.3% | 73.7% | 64.5% | 58.5% | 57.9% | 65.1% |
+* **Rule 3 as a mask.** Each package keeps, per release, the ranges it requires; a release a
+  pair may move to is one that rule 3 allows with nothing else moving (`Rules.allowed`, a
+  bitmask over the package's releases). Scores are per stretch of releases that the same
+  advisories cover, and a stretch is worth its newest allowed release.
+* **Upgrades of one deployment can still conflict** with each other (each is fine alone); the
+  later ones are dropped (`_settle`) until rule 3 holds for what is left.
+* **Rule 4 exactly.** Rule 4 now means sets of upgrades, so a slot may stay free only if no set
+  that rule 3 lets join the plan would close an exposure. `Rules.closing` searches those sets:
+  variables are the packages tied to the target by requirements (the connected component of the
+  requirement graph at the running versions), domains are masks of releases, a forced-move
+  variable is assigned most-constrained first (newest, or already bought, first), a signature
+  dedupe stops equal subproblems, and a price limit cuts what the slots left cannot pay. It
+  returns a set that fits the slots left, or none, or "out of nodes". The search is checked
+  against brute force on 15,000 random small cases.
+* **Bounded.** A plan spends at most 30,000 search nodes (`NODES`), counted rather than timed, so
+  a plan depends only on its input. A search that finds a set is kept per deployment and reused
+  until a release or requirement changes (a node count is charged again, so a warm plan equals a
+  cold one). If the nodes run out the plan stops filling: rule 4 would then be unproved, which
+  never happened in any quarter below or in any fuzz case.
 
-## Why it wins
+## Experiments
+
+One change at a time against the kept planner, over seeds 1-8 and the three profiles; kept only
+if the total improved and no run broke a rule or exceeded the time limit.
+
+| # | Change | Standard | Shared | Staggered | Kept |
+|---|---|---|---|---|---|
+| 0 | Stage-3 starting policy (`bench/baseline.py`) | 1,476,873,621 | 2,255,089,542 | 2,170,026,214 | baseline |
+| 1 | v1: stage-2 greedy over allowed releases, rule-4 fill with `closing` | 956,581,799 | 1,717,511,160 | 1,696,358,400 | yes |
+| 2 | v1.1: fill keeps sets per deployment, closing order per stretch (speed only) | same | same | same | yes (identical plans, 3 to 6 times faster) |
+
+### Speed (planner alone, one core, ms median / slowest, `bench/timing.py`)
+
+| Input | Open exposures | Cold | New day | After a new exploit flag |
+|---|---|---|---|---|
+| stage-2 shapes (four ecosystems) | 10,000 to 54,000 | 55-59 | 0.2 / 16 | 10-14 |
+| trios (clusters of 3, bands of 5 versions) | 53,853 | 100 | 33 slowest | 17.5 / 21.8 |
+| knots (clusters of 5) | 53,333 | 233 | 43 slowest | 14.8 / 27.8 |
+
+## Stage 2's planner (carried over)
+
+Everything below is stage 2's record (world_2, stage-2 starting policy). The rules still hold in
+stage 3 for what they say; in stage 3 each is read over the releases rule 3 allows.
+
+### Why it won there
 
 Capacity is what limits the result, so what matters is what each slot buys. Over the default
 quarters of seeds 1-8 a day has 14.7 slots on average and, after the plan, about 110 (deployment,
@@ -45,13 +92,11 @@ policy takes the oldest release that closes one exposure, on one deployment at a
 the pair open to the package's other advisories, and it does not look for the release that many
 deployments can share.
 
-The same planner with more slots (seeds 1-8) shows how much capacity still matters:
-
 | Slots | as given | × 1.25 | × 2 | × 1000 |
 |---|---|---|---|---|
-| Planner loss (millions) | 164.6 | 126.0 | 74.5 | 58.7 |
+| Planner loss, stage 2 (millions) | 164.6 | 126.0 | 74.5 | 58.7 |
 
-## The rules in the planner
+### The rules in the planner
 
 1. **Plain package, one (deployment, package) per slot:** the target is the release that closes
    the most weight less the weight of any exposure it would newly open (the newest among equals),
@@ -74,96 +119,39 @@ The same planner with more slots (seeds 1-8) shows how much capacity still matte
 
 Yanked releases are never in the planner's input and frozen deployments are skipped.
 
-## Speed
+### Speed (stage 2)
 
-All requests share one lock, so a plan must not redo the whole fleet's work (item 4: 50
-concurrent plans within 1 s on 2 CPUs). `plan(inp, memo)` keeps what it worked out beside what it
-was worked out from, and uses it again only while that still holds:
+All requests share one lock, so a plan must not redo the whole fleet's work (50 concurrent plans
+within 1 s on 2 CPUs). `plan(inp, memo)` keeps what it worked out beside what it was worked out
+from, and uses it again only while that still holds: each package's releases and advisories, and
+each pair's scores, while the package and the pair are unchanged and the day has not changed
+their weights; each upgrade record per deployment and release; the whole plan while every input
+to it is unchanged: the latest plan, or the one made for the same weekday a week before. A plan
+is the same with or without the memo, so a restart or an import cannot change it. The garbage
+collector is paused while a plan is made.
 
-* each package's releases and advisories, and each pair's scores, while the package and the pair
-  are unchanged and the day has not changed their weights; pairs with the same exposures share
-  one score list;
-* each upgrade record, per deployment and release;
-* the whole plan while every input to it is unchanged: the latest plan, or the one made for the
-  same weekday a week before (who may be upgraded goes by weekday).
-
-A plan is the same with or without the memo, so a restart or an import (which start a new one)
-cannot change it. The garbage collector is paused while a plan is made: a plan creates no
-reference cycle, and collections meanwhile rescanned the whole state.
-
-Planner alone, one core, ms as median / slowest (`bench/timing.py`):
-
-| Input | Open exposures | Starting policy | Cold | Same day | New day | After a new exploit flag |
-|---|---|---|---|---|---|---|
-| busiest day of a largest quarter | 5,738 | 5.8 / 6.3 | 5.1 / 5.3 | 0.1 / 0.1 | 1.4 / 2.3 | 0.9 / 1.7 |
-| full volume, mostly recent versions | 10,062 | 17.7 / 18.1 | 45 / 46 | 0.1 / 0.2 | 0.2 / 16 | 10 / 11 |
-| full volume, hardly two alike | 48,778 | 175 / 188 | 36 / 36 | 0.1 / 0.2 | 0.2 / 13 | 8.2 / 8.9 |
-| everything exposed | 54,000 | 511 / 523 | 34 / 35 | 0.2 / 0.2 | 0.2 / 12 | 7.1 / 7.5 |
-
-Cold is a first plan with no memo, as after a restart; then, with the memo, the same day again,
-each of the 50 days after, and 30 plans each after one more advisory is flagged.
-
-In Docker (2 CPUs, 3 GiB), on the verifier's hardest load cases
-(`tests/verifier/test_load.py -k hardly`: about 48,000 open exposures whose ranges, versions and
-fix-by days hardly repeat; 50 plans for days 7 to 56 at once after a restart), worst reply in
-seconds over the verifier's run and mine:
-
-| Ecosystems | A window every day | A day off, a different one per deployment |
-|---|---|---|
-| plain | 0.28 to 0.29 | 0.25 to 0.27 |
-| heron | 0.61 to 0.68 | 0.58 to 0.77 |
-| all four | 0.53 | 0.61 to 0.79 |
-
-The day off is the worst case: consecutive days then have different deployments to upgrade, so
-each day is planned anew. Some of the 50 requests can arrive late and be refused as `stale_time`;
-with all 50 accepted one at a time, the heron case with a day off needs 1.03 s of server work
-(planner 0.56 s, median 11.6 ms a plan), so a run that refuses none can come near the 1 s limit.
-On the other load shapes, fifty days at once take 0.30 s and the mixed load 0.24 s.
-
-## Experiments
-
-Stage 2, seeds 1-8, one change at a time against the kept planner (loss 164,640,792, gap 62.51%).
-A change was kept only if it clearly did better on these seeds and held up on seeds 101-108.
-
-### Shared slots (new in stage 2)
-
-| Change | Gap | Loss against kept | Kept |
-|---|---|---|---|
-| Releases priced one deployment at a time (sharing only saves slots) | 57.58% | +13.2% (101-108: +13.6%, worse on every seed) | no: group pricing is the largest single gain |
-| No free riders (rule 6) | 62.12% | +1.06% (101-108: +1.62%, worse on every seed) | no: riders stay |
-| Shared releases' value × 0.7 / 0.85 / 1.2 / 1.5 / 3 against plain pairs | 62.15 / 62.53 / 62.44 / 62.13 / 59.70% | +0.98 / −0.06 / +0.18 / +1.01 / +7.49% | 1 stays |
-
-### Weights and timing
+### Stage 2 experiments (seeds 1-8, gap against the stage-2 starting policy; kept 62.51%)
 
 | Change | Gap | Kept |
 |---|---|---|
+| Releases priced one deployment at a time (sharing only saves slots) | 57.58% | no: group pricing is the largest single gain |
+| No free riders (rule 6) | 62.12% | no: riders stay |
+| Shared releases' value × 0.7 / 0.85 / 1.2 / 1.5 / 3 against plain pairs | 62.15 / 62.53 / 62.44 / 62.13 / 59.70% | 1 stays |
 | Clear release × 1 / 1.5 / 2.5 / 3, shared pairs (kept 2) | 61.12 / 62.37 / 62.39 / 62.15% | 2 |
-| Clear release × 1 / 2.5 / 3, plain pairs (kept 2) | 60.74 / 62.55 / 62.26% | 2 (2.5 is noise) |
+| Clear release × 1 / 2.5 / 3, plain pairs (kept 2) | 60.74 / 62.55 / 62.26% | 2 |
 | Overdue factor averaged over 3 / 14 days (kept 7) | 61.92 / 62.41% | 7 |
 | Window wait 0.2 / 0.04 per day (kept 0.1) | 62.35 / 62.29% | 0.1 |
-| No window wait for shared pairs | 62.02% | no |
-| Own window wait for shared pairs, 1 / 0.33 / 0.17 per day | 62.50 / 62.59 / 62.53% | no: noise |
-
-### Ideas not kept
-
-| Change | Gap | Why not |
-|---|---|---|
-| Weigh an unexploited advisory's likelihood of exploitation, strength 0.15 / 0.3 / 0.5 / 1 | 62.56 / 62.59 / 62.68 / 62.35% | 0.5 is worse on 101-108 (61.89% against 62.08%) |
-| Weigh an exposure an upgrade would open at 0.5 / 2 of one it closes | 62.53 / 62.50% | noise |
-| Scale a partial upgrade by 0.25 / 0.5 / 0.75 while an announced fix is not out | 62.02 / 62.50 / 62.51% | no gain |
-| Spend slots left after rule 4 on upgrades that close nothing | 62.51 to 62.55% | the planner already uses 98.6% of the slots |
-| Shared wait 0.33 per day with shared value × 1.3 | 62.60% | mixed seed by seed on 101-108 (62.08%) |
-
-### Carried over from stage 1
+| Weigh an unexploited advisory's likelihood of exploitation, strength 0.15 / 0.3 / 0.5 / 1 | 62.56 / 62.59 / 62.68 / 62.35% | no: 0.5 is worse on seeds 101-108 |
+| Spend slots left after rule 4 on upgrades that close nothing | 62.51 to 62.55% | no: 98.6% of slots are used already |
 
 Stage 1's experiments (`stage-1/docs/OPTIMIZATION.md`, world_1) chose the plain target (most
-weight, newest of equals, ranked by that total: 47% to 51%), the 7-day lookahead (against 3 to
-120 days), the window wait, and counting newly opened exposures.
+weight, newest of equals, ranked by that total), the 7-day lookahead, the window wait, and
+counting newly opened exposures.
 
 ## Checks
 
-* world_2 checked rules 3 and 4 on every plan of every quarter above.
-* A scratch fuzzer, at this version: 6,000 random small states against a brute-force check of
-  rules 3 and 4 and a plain reference greedy, with inputs in shuffled order; and 60,000 plans on
-  slowly changing states, memo carried over against from nothing, rules checked. All equal, no
-  breaks. The plans also match the previous version's on 690 days of the load-test states.
+* world_3 checked rules 3 and 4 on every plan of every quarter above.
+* `tests/builder`: 129 passed at 53c4a79.
+* A scratch fuzzer on random worlds with requirements: 10,500 states (one-off and slowly
+  changing), rules 3 and 4 checked by exhaustion, inputs in shuffled order, memo carried over
+  against from nothing. All equal, no breaks.
