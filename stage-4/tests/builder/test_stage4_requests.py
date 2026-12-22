@@ -179,3 +179,22 @@ def test_known_outside_its_days_is_refused(service, query):
     post(service, "feed", "/releases", {"package": "q", "version": "1.0.0", "day": 5}, "q")
     for path in ("/exposures", "/summary"):
         assert code(get(service, path, query)) == (422, "validation_failed"), path
+
+
+def test_a_late_scan_behind_a_later_closing_scan_reopens_the_days_between(service):
+    """A scan dated 21 opens d2's exposure; a scan dated 25, arrived first, closes it. The
+    totals for days 21-24 count it, those for 25-29 do not (verifier's and designer's repro)."""
+    post(service, "scanner", "/deployments/d2/scans",
+         {"day": 3, "packages": [{"package": "libz", "version": "1.1.0"}]}, "d2-3")
+    post(service, "feed", "/releases", {"package": "q", "version": "1.0.0", "day": 30}, "q")
+    for day, version in ((25, "1.1.0"), (21, "1.0.0")):
+        assert post(service, "scanner", "/deployments/d2/scans",
+                    {"day": day, "packages": [{"package": "libz", "version": version}]},
+                    f"late-{day}")[0] == 200
+    risk = {}
+    for day in range(18, 31):
+        listed = get(service, "/exposures", f"as_of={day}")[1]["exposures"]
+        summary = get(service, "/summary", f"as_of={day}")[1]
+        assert summary["open_exposures"] == len(listed) == (2 if 21 <= day <= 24 else 1), day
+        risk[day] = summary["risk"]
+    assert risk[20] == risk[25] == risk[29] < risk[21] == risk[24]

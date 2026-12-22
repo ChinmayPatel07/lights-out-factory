@@ -82,16 +82,16 @@ class Ledgers:
         snapshot = self._snapshots[index]
         return snapshot.ledger if known_before is None else snapshot.known_before(known_before)
 
-    def snapshots_from(self, day: int, split: bool) -> list[Snapshot]:
-        """The snapshots answering for `day` and later days. With `split`, `day` gets a snapshot
-        of its own first (a copy of the one answering for it, deltas included), so that a change
-        from `day` on leaves the days before it alone."""
+    def snapshots_from(self, day: int) -> list[Snapshot]:
+        """The snapshots answering for `day` and later days."""
+        return self._snapshots[max(bisect.bisect_right(self._days, day) - 1, 0):]
+
+    def split(self, day: int) -> None:
+        """Give `day` a snapshot of its own (a copy of the one answering for it, deltas
+        included), so that a change from `day` on leaves the days before it alone."""
         index = bisect.bisect_right(self._days, day) - 1
-        if index < 0:
-            return self._snapshots[:]
-        if split and self._days[index] != day:
+        if index >= 0 and self._days[index] != day:
             source = self._snapshots[index]
-            index += 1
-            self._days.insert(index, day)
-            self._snapshots.insert(index, Snapshot(day, source.ledger.copy(), list(source.deltas)))
-        return self._snapshots[index:]
+            self._days.insert(index + 1, day)
+            self._snapshots.insert(index + 1, Snapshot(day, source.ledger.copy(),
+                                                       list(source.deltas)))

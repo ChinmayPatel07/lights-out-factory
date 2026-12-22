@@ -316,7 +316,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         advisory_id = event["advisory_id"]
         exploited_day = event.get("since", event["day"])
         log = self.advisory_logs[advisory_id]
-        snapshots = self.ledgers.snapshots_from(exploited_day, split=False) \
+        snapshots = self.ledgers.snapshots_from(exploited_day) \
             if exploited_day < self.highest_day else []
         pairs = [(d, advisory_id) for d in sorted(self._ever_by_advisory.get(advisory_id, ()))]
         before = [[self._weight(pair, snapshot.day) for pair in pairs] for snapshot in snapshots]
@@ -401,6 +401,9 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         """Apply a change dated on the highest accepted day to these pairs: rebuild their
         episodes from `moment` when given, and move their weight in the live totals."""
         day = self.highest_day
+        if change is None and moment is not None:
+            self._flip_now(pairs, moment)
+            return
         old = [self._weight(pair, day) for pair in pairs]
         if change is not None:
             change()
@@ -409,6 +412,44 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 self._rebuild(pair, moment)
             self._move_live(weight, self._weight(pair, day))
             self._sync_open(pair)
+
+    def _flip_now(self, pairs: list[Pair], moment: Moment) -> None:
+        """Only what runs or what an advisory covers changed, at the latest moment: open or
+        close the pairs for which rule 2 now holds or stops holding; the others keep their
+        episodes and their weight. This is `_rebuild`, `_weight` and `_sync_open` in short for
+        the common case, where everything stands as it is now: it runs for every scan."""
+        live, touched = self.ledgers.live, {}
+        for pair in pairs:
+            deployment_id, advisory_id = pair
+            advisory = self.advisories[advisory_id]
+            record = self.deployments[deployment_id]
+            running = record.packages.get(advisory.package)
+            holds = running is not None and advisory.affects(running[1])
+            episodes = self.episodes.get(pair, ())
+            if holds == (bool(episodes) and episodes[-1][1] is None):
+                continue
+            opened = moment[0] if holds else episodes[-1][0][0]
+            due = fix_by(opened, advisory.severity)
+            accepted = self._accepted_through(pair, moment[0]) if pair in self.acceptances \
+                else None
+            weight = ((due, advisory.exploited_day, accepted),
+                      record.criticality * advisory.severity)
+            if holds:
+                self.episodes[pair] = episodes + ((moment, None),)
+                self._note_ever(deployment_id, advisory_id, advisory.package[0])
+                live.add(weight, 1)
+                self.exposures[pair] = Exposure(deployment_id, advisory_id, opened, due)
+                self._open_by_deployment.setdefault(deployment_id, set()).add(advisory_id)
+                self._open_by_advisory.setdefault(advisory_id, set()).add(deployment_id)
+            else:
+                live.add(weight, -1)
+                self.episodes[pair] = episodes[:-1] + ((episodes[-1][0], moment),)
+                del self.exposures[pair]
+                self._open_by_deployment[deployment_id].discard(advisory_id)
+                self._open_by_advisory[advisory_id].discard(deployment_id)
+            touched.setdefault(deployment_id, set()).add(advisory.package[0])
+        for deployment_id, ecosystems in touched.items():
+            self._exposures_changed(deployment_id, ecosystems)
 
     def _rescan_past(self, pairs: list[Pair]) -> None:
         """A scan dated before the highest accepted day: rebuild the pairs' episodes from its
@@ -422,7 +463,14 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 changes.append((pair, old, new))
         if not changes:
             return
-        for snapshot in self.ledgers.snapshots_from(day, split=True):
+        # A snapshot answers for its day up to the next one: every day on which an exposure
+        # now starts or stops (or used to) needs a snapshot of its own.
+        for bound in sorted({moment[0] for _, old, new in changes for episode in old + new
+                             for moment in episode
+                             if moment is not None and day <= moment[0] < self.highest_day}
+                            | {day}):
+            self.ledgers.split(bound)
+        for snapshot in self.ledgers.snapshots_from(day):
             for pair, old, new in changes:
                 before = self._weight(pair, snapshot.day, old)
                 after = self._weight(pair, snapshot.day, new)
