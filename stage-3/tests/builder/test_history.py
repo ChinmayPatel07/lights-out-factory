@@ -221,3 +221,15 @@ def test_reads_do_not_wait_for_a_plan_being_worked_out(tmp_path, monkeypatch):
         worker.join(10)
     assert planned[0][0] == 201
     assert call(service, "ops", "GET", "/summary")[1]["day"] == day + 1
+
+
+def test_a_plan_repeated_from_the_planner_cache_reads_as_one_worked_out_afresh(tmp_path):
+    path = tmp_path / "journal.jsonl"
+    service = Service(str(path))
+    random_quarter(service, random.Random(3), 80)
+    day = service._state.highest_day  # pylint: disable=protected-access
+    answers = [call(service, "ops", "POST", "/plans", {"day": day + i, "slots": 1000})[1]["plan"]
+               for i in (1, 2)]
+    assert answers[0]["upgrades"] and answers[0]["upgrades"] == answers[1]["upgrades"]
+    restarted = Service(str(path))
+    assert restarted._state.plans == service._state.plans  # pylint: disable=protected-access

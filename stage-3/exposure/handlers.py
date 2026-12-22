@@ -239,13 +239,14 @@ def decide_plan(state: State, caller: str, params: dict, body: dict) -> dict:  #
         raise conflict("already_planned", "that day already has a plan")
     upgrades = plan(state.plan_input(body["day"], body["slots"]), state.plan_memo)
     return {"t": "plan", "day": body["day"], "slots": body["slots"],
-            "upgrades": [state.upgrade_view(u) for u in upgrades]}
+            "upgrades": state.plan_views(upgrades)}
 
 
 def prewarm_planner(state: State) -> None:
     """Fill the planner's memo for a replayed state before serving, so the first plans after a
-    restart do not pay for it. The memo is keyed by content, so plans come out the same."""
-    plan(state.plan_input(state.highest_day, 1000), state.plan_memo)
+    restart do not pay for it. The memo is keyed by content, so plans come out the same; the
+    views of the upgrades it chose are kept too."""
+    state.plan_views(plan(state.plan_input(state.highest_day, 1000), state.plan_memo))
 
 
 def respond_plan(state: State, event: dict) -> tuple[int, str]:

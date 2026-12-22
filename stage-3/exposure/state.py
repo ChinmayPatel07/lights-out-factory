@@ -127,6 +127,12 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.plans: dict[int, str] = {}  # day -> the plan's JSON text
         self._upgrade_views: dict[Upgrade, dict] = {}
         self._view_texts: dict[int, str] = {}  # id of a view in _upgrade_views -> its JSON text
+        # The planner answers from its cache with the very list it returned before: the last
+        # such list, its views and their joined text, so a repeated plan costs no lookups.
+        self._last_plan: tuple[list, list, str] = ([], [], "")
+        # The planner hands back the same Upgrade objects plan after plan; looking them up by
+        # identity spares hashing each one. An entry holds its upgrade, so its id stays its own.
+        self._views_by_id: dict[int, tuple[Upgrade, dict, str]] = {}
         self.responses: dict[tuple[str, str], StoredResponse] = {}
         # What plans read, kept as immutable objects replaced only when their content changes,
         # so the planner's memo can recognise what it has already evaluated.
@@ -210,6 +216,23 @@ class State:  # pylint: disable=too-many-instance-attributes
             self._view_texts[id(view)] = encode(view)  # views are never freed, so ids stay theirs
         return view
 
+    def plan_views(self, upgrades: list[Upgrade]) -> list[dict]:
+        """The views of the upgrades a plan chose, in order."""
+        if upgrades is not self._last_plan[0]:
+            by_id = self._views_by_id
+            if len(by_id) > 4 * len(self._upgrade_views) + 1024:  # equal upgrades made anew
+                by_id.clear()
+            views, texts = [], []
+            for upgrade in upgrades:
+                known = by_id.get(id(upgrade))
+                if known is None or known[0] is not upgrade:
+                    view = self.upgrade_view(upgrade)
+                    known = by_id[id(upgrade)] = (upgrade, view, self._view_texts[id(view)])
+                views.append(known[1])
+                texts.append(known[2])
+            self._last_plan = (upgrades, views, ",".join(texts))
+        return self._last_plan[1]
+
     def _apply_freeze(self, event: dict) -> None:
         self.freezes.setdefault(event["deployment_id"], []).append((event["from"], event["until"]))
 
@@ -289,12 +312,12 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def _apply_plan(self, event: dict) -> None:
         """Keeps the plan as JSON text; a plan repeats known upgrades, whose texts are reused."""
-        texts = [self._view_texts.get(id(upgrade)) for upgrade in event["upgrades"]]
-        if None in texts:  # replayed from the journal: not views of this state
+        if event["upgrades"] is self._last_plan[1]:
+            joined = self._last_plan[2]
+            text = f'{{"day":{event["day"]},"slots":{event["slots"]},"upgrades":[{joined}]}}'
+        else:  # replayed from the journal: not views of this state
             text = encode({"day": event["day"], "slots": event["slots"],
                            "upgrades": event["upgrades"]})
-        else:
-            text = f'{{"day":{event["day"]},"slots":{event["slots"]},"upgrades":[{",".join(texts)}]}}'
         self.plans[event["day"]] = text
 
     def _reconsider(self, deployment_id: str, advisory: Advisory, day: int) -> None:
