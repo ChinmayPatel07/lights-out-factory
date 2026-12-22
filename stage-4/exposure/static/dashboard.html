@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure · operations</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard/dashboard.css">
+<script src="/dashboard/dashboard.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="wrap">
+    <h1>Exposure <span>operations</span></h1>
+    <form id="open-form" class="controls" autocomplete="off">
+      <label class="field grow">Ops token
+        <input type="text" id="token" data-testid="dashboard-token" spellcheck="false"
+               autocapitalize="off" autocomplete="off">
+      </label>
+      <button type="submit" class="primary" data-testid="dashboard-open">Open</button>
+      <button type="button" id="refresh" data-testid="dashboard-refresh">Refresh</button>
+      <label class="field">Ecosystem
+        <select id="ecosystem" data-testid="exposures-ecosystem">
+          <option value="">All ecosystems</option>
+          <option value="plain">plain</option>
+          <option value="wren">wren</option>
+          <option value="heron">heron</option>
+          <option value="crane">crane</option>
+        </select>
+      </label>
+    </form>
+  </div>
+</header>
+
+<main class="wrap">
+  <p id="status" class="note" role="status">Enter the ops token and press Open to see the fleet.</p>
+  <p id="error" class="alert" role="alert" data-testid="dashboard-error" hidden></p>
+  <p id="problem" class="alert warn" role="alert" data-testid="dashboard-problem" hidden></p>
+
+  <div id="fleet" hidden>
+    <section aria-label="Summary">
+      <dl class="tiles">
+        <div class="tile"><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+        <div class="tile"><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+        <div class="tile late"><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+        <div class="tile hot"><dt>Exploited, open</dt><dd data-testid="summary-exploited-open"></dd></div>
+        <div class="tile"><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+      </dl>
+    </section>
+
+    <section aria-labelledby="list-title">
+      <h2 id="list-title">Open exposures</h2>
+      <div class="table" role="table" aria-labelledby="list-title">
+        <div class="row head" role="row">
+          <span role="columnheader">Deployment</span>
+          <span role="columnheader">Advisory</span>
+          <span role="columnheader">Package</span>
+          <span role="columnheader" title="Top-level packages that bring this package in">Via</span>
+          <span role="columnheader">Version</span>
+          <span role="columnheader">Fix by day</span>
+          <span role="columnheader">State</span>
+        </div>
+        <div id="rows" role="rowgroup" data-testid="exposures"></div>
+      </div>
+      <p id="empty" class="note empty" hidden></p>
+      <p id="more" class="note" hidden>Showing the first 50 exposures; more are open.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>
