@@ -117,8 +117,9 @@ class Api:
                 "severity": severity, "likelihood": likelihood, "day": day}
         return self.post("/advisories", body, **{"token": FEED, **kw})
 
-    def exploited(self, advisory_id, day, **kw):
-        return self.post(f"/advisories/{advisory_id}/exploited", {"day": day}, **{"token": FEED, **kw})
+    def exploited(self, advisory_id, day, since=None, **kw):
+        body = {"day": day} if since is None else {"day": day, "since": since}
+        return self.post(f"/advisories/{advisory_id}/exploited", body, **{"token": FEED, **kw})
 
     def scan(self, deployment_id, packages, day=0, **kw):
         body = {"day": day, "packages": [{**named(p), "version": v} for p, v in packages.items()]}
@@ -134,6 +135,23 @@ class Api:
 
     def change(self, deployment_id, day, **fields):
         return self.post(f"/deployments/{deployment_id}/changes", {"day": day, **fields})
+
+    def amend(self, advisory_id, day, ranges=None, severity=None, **kw):
+        body = {"day": day}
+        if ranges is not None:
+            body["ranges"] = [{"introduced": a, "fixed": b} for a, b in ranges]
+        if severity is not None:
+            body["severity"] = severity
+        return self.post(f"/advisories/{advisory_id}/amendments", body, **{"token": FEED, **kw})
+
+    def withdraw(self, advisory_id, day, **kw):
+        return self.post(f"/advisories/{advisory_id}/withdrawal", {"day": day},
+                         **{"token": FEED, **kw})
+
+    def accept(self, deployment_id, advisory_id, until, day, **kw):
+        body = {"deployment_id": deployment_id, "advisory_id": advisory_id, "until": until,
+                "day": day}
+        return self.post("/acceptances", body, **{"token": OPS, **kw})
 
     def plan(self, day, slots, **kw):
         return self.post("/plans", {"day": day, "slots": slots}, **kw)
