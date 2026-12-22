@@ -4,18 +4,17 @@ Entry for the Starfield Labs **Dark Factory Hackathon** with BAND. Track: **expo
 
 A five-seat Band Desktop factory (lead, builder, designer, optimizer, verifier) built the Exposure service from the specifications with one human message and no steering.
 
-> Lines marked **TODO** are filled after the run.
 
 ## Results
 
 | Stage | Folder | Shipped checks, isolated mode | Notes |
 |---|---|---|---|
-| 1 | `stage-1/` | TODO | |
-| 2 | `stage-2/` | TODO | |
-| 3 | `stage-3/` | TODO | |
-| 4 | `stage-4/` | TODO | |
+| 1 | `stage-1/` | Accepted by the verifier; harness `claimed stage: 1` in host and isolated mode | Four defects the checker passed were caught in review and fixed |
+| 2 | `stage-2/` | Accepted by the verifier; harness `claimed stage: 2`; dashboard checked at 1280 and 360 px | Known limit D-17: 50 plans at the largest test shape took 1.19 s |
+| 3 | `stage-3/` | Accepted at `3214bb2`: 72 of 72 checklist items; harness `claimed stage: 3` in host and isolated mode | 363 verifier, 154 contract and 136 builder tests; import 7.63 s (limit 10 s) |
+| 4 | not submitted | Run stopped at 10:38 AM ET before the verifier's verdict | Two load tests still failed (import 14.3 s, one mix 1.05 s); the unfinished folder was removed in its own commit |
 
-Planner quality on the stage simulator: TODO (our loss versus the specification's starting policy, same seeds, from `stage-N/docs/OPTIMIZATION.md`).
+Planner quality, loss against the specification's starting policy on the same seeds (lower is better): stage 1 −56.7% (−52.6% on seeds never used for tuning); stage 3 −64% to −87% by profile on the verifier's own runs. Details in `stage-N/docs/OPTIMIZATION.md`.
 
 ## How to read this repository
 

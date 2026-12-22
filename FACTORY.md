@@ -2,7 +2,6 @@
 
 A five-seat coding factory for Band Desktop. One human message starts it; the seats plan, build, measure, verify and report without further input. Everything in `mandates/` is generic: point the same five seats at a different specification and they work the same way.
 
-> Lines marked **TODO** are filled from `usage.json`, `room.json` and the harness reports after the run.
 
 ## At a glance
 
@@ -68,17 +67,24 @@ That run reached `claimed stage: 1` in both host and isolated mode with no human
 
 ### Bad work caught in the submitted run
 
-TODO: filled from the rejections table in `docs/xray.html`.
+| What went wrong | Caught by | Outcome |
+|---|---|---|
+| Stage 1: non-ASCII import, a 5,000-digit limit and OPTIONS/HEAD dropped the connection or answered 501 HTML; the official checker passed them | designer review | Lead rejected; builder fixed all four with regression tests |
+| Stage 1: replies sent as two writes stalled under delayed ACK in Docker | builder | Fixed before handoff |
+| Stage 2: a full quarter exported as 259 MB in 2.4–2.9 s (limit 1 s) and could not be re-imported | verifier | Rejected; export became 7.5 MB in 0.07 s |
+| Stage 3: the planner's search budget ran out and stopped at 1,499 of 8,540 upgrades, breaking rule 4 | verifier | Refused to accept it as a documented limit; optimizer fixed the search |
+| Stage 3: 50 cold plans 1.3–1.6 s, import 13 s | verifier | Lock split, cross-day memo and decision D-23; all passed with margin |
+| Stage 4: summary and exposure list disagreed after two late scans | verifier | Builder fixed it with a regression test in 30 minutes |
 
 ## Measured cost and time
 
 | Measure | Value |
 |---|---|
-| Delivery time, first to last seat message | TODO |
-| Tokens by model (from `usage.json`) | TODO |
-| Handoffs by @handle | TODO |
-| Rejections / acceptances | TODO |
-| Commits by seat | TODO |
+| Delivery time, dispatch to stop | Dec 20 10:30 PM to Dec 22 10:38 AM ET; stage 3 accepted Dec 22 3:08 AM. About 6 hours of seat work; the rest was waiting on plan usage limits (see interruptions) |
+| Cost | About $149 API-equivalent as shown by Band, run on a Claude Pro plan; tokens by model in `usage.json` |
+| Handoffs by @handle | See the handoff matrix in `docs/xray.html` |
+| Rejections / acceptances | Stages 1, 2 and 3 accepted; at least 9 revisions rejected or failed early checks (table above) |
+| Commits by seat | See `docs/xray.html` and `git log` |
 
 ### Interruptions in the submitted run
 
@@ -92,6 +98,10 @@ TODO: filled from the rejections table in `docs/xray.html`.
 | 8:50 AM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
 | 9:45 AM | The limit stopped the seats again, after the verifier rejected stage 2 on plan time only | Nothing until the reset at 1:50 PM |
 | 1:59 PM | The seats were idle after the reset | Stopped and started the lead with Band's control. No message sent |
+| 6:52 PM, Dec 21 | Same | Stopped and started the lead. No message sent |
+| 8:59 PM, Dec 21 | Limit hit at about 8:55 PM | Used the plan's one free limit reset, then stopped and started the lead. No message sent |
+| 2:06 AM and 9:41 AM, Dec 22 | Same after each reset | Stopped and started the lead. No message sent |
+| 10:38 AM, Dec 22 | Deadline | Stopped all agents with Band's control, stage 4 unfinished |
 
 ## What we tried or ruled out
 
