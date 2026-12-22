@@ -436,6 +436,10 @@ def test_reads_of_the_past_at_volume(churned):
                     f"summary as of day {day} x50", status=200)
     mixed = together(lambda i: read(i) if i % 3 else api.plan(180 + i, 1000), range(150))
     assert all(r.status in (200, 201, 409) for r in mixed)
+    plans = [r for i, r in enumerate(mixed) if i % 3 == 0]
+    reads = [r for i, r in enumerate(mixed) if i % 3]
+    print(f"plans: worst {max(r.elapsed for r in plans):.3f}s statuses {sorted({r.status for r in plans})}; "
+          f"reads: worst {max(r.elapsed for r in reads):.3f}s")
     assert_fast(mixed, "reads of the past between plans")
 
 
