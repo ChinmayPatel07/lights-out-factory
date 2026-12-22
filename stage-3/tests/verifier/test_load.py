@@ -355,13 +355,13 @@ def test_a_bundle_plan_at_volume_leaves_nothing_closable(image, size, ecosystems
         del oracle._remember
         print("open exposures", api.summary()["open_exposures"], len(oracle.open))
         every = dict(oracle.open)
-        for slots in (1000, 300):
-            reply = api.plan(7, slots)
+        for day, slots in ((7, 1000), (8, 300)):
+            reply = api.plan(day, slots)
             assert reply.status == 201
             upgrades = reply.body["plan"]["upgrades"]
             sample = rng.sample(sorted(every), min(300, len(every)))
             oracle.open = {k: every[k] for k in sample}
-            oracle.check_plan(7, slots, upgrades, "mend")
+            oracle.check_plan(day, slots, upgrades, "mend")
             print(f"{slots} slots: {len(upgrades)} upgrades, rule 4 held on {len(sample)} exposures")
     finally:
         box.remove()
