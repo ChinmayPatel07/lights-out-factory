@@ -22,7 +22,7 @@ class RiskLedger:
             bucket = self._buckets[bucket_key] = [0, 0]
         bucket[0] += sign
         bucket[1] += sign * base
-        if bucket[0] == 0:
+        if bucket == [0, 0]:  # undoing changes out of order passes through other zero counts
             del self._buckets[bucket_key]
 
     def copy(self) -> "RiskLedger":

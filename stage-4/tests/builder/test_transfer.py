@@ -149,8 +149,7 @@ def test_exports_between_writes_match_a_fresh_export(tmp_path):
     assert later == Service(str(path)).handle(Request("GET", "/_test/export", "", {}, b"")).body
 
 
-STAGE_2 = Path(__file__).resolve().parents[3] / "stage-2"
-_STAGE_2_QUARTER = """
+_EARLIER_QUARTER = """
 import json, sys
 from exposure.service import Request, Service
 service = Service(sys.argv[1])
@@ -168,16 +167,30 @@ answers = [go("POST", "/releases", {"ecosystem": "wren", "package": "lib", "vers
               "ranges": [{"introduced": None, "fixed": None}], "severity": 90, "likelihood": 9,
               "day": 4}, key="a1"),
            go("POST", "/deployments/d1/scans", {"day": 9, "packages": [{"ecosystem": "wren",
-              "package": "lib", "version": "1.0.0"}]}, token="scan-tok", key="s1")]
+              "package": "lib", "version": "1.0.0"}]}, token="scan-tok", key="s1"),
+           go("POST", "/advisories/A1/exploited", {"day": 9}, key="x1")]
 export = service.handle(Request("GET", "/_test/export", "", {}, b"")).body.decode()
 print(json.dumps({"answers": answers, "export": export}))
 """
 
 
-def stage_2_quarter(tmp_path):
-    """A small quarter run by the stage-2 service: its answers and its export document."""
-    out = subprocess.run([sys.executable, "-c", _STAGE_2_QUARTER, str(tmp_path / "s2.jsonl")],
-                         cwd=STAGE_2, capture_output=True, text=True, check=True)
+EARLIER_REQUESTS = [
+    ("feed", "/releases", {"ecosystem": "wren", "package": "lib", "version": "1.0.0", "day": 2},
+     "r1"),
+    ("feed", "/advisories", {"advisory_id": "A1", "ecosystem": "wren", "package": "lib",
+                             "ranges": [{"introduced": None, "fixed": None}], "severity": 90,
+                             "likelihood": 9, "day": 4}, "a1"),
+    ("scanner", "/deployments/d1/scans", {"day": 9, "packages": [
+        {"ecosystem": "wren", "package": "lib", "version": "1.0.0"}]}, "s1"),
+    ("feed", "/advisories/A1/exploited", {"day": 9}, "x1")]
+
+
+def earlier_quarter(tmp_path, stage):
+    """A small quarter (EARLIER_REQUESTS) run by an earlier stage's service: its answers and
+    its export document."""
+    folder = Path(__file__).resolve().parents[3] / f"stage-{stage}"
+    out = subprocess.run([sys.executable, "-c", _EARLIER_QUARTER, str(tmp_path / "s.jsonl")],
+                         cwd=folder, capture_output=True, text=True, check=True)
     result = json.loads(out.stdout)
     return result["answers"], result["export"].encode()
 
@@ -188,23 +201,16 @@ def get(service, path, query=""):
 
 
 def test_a_stage_2_export_imports_with_exact_retries_and_a_history_floor(tmp_path):
-    answers, document = stage_2_quarter(tmp_path)
-    service = Service(str(tmp_path / "s3.jsonl"))
+    answers, document = earlier_quarter(tmp_path, 2)
+    service = Service(str(tmp_path / "s4.jsonl"))
     assert service.handle(Request("POST", "/_test/import", "", {}, document)).status == 204
-    retries = [post(service, caller, path, body, key) for caller, path, body, key in [
-        ("feed", "/releases", {"ecosystem": "wren", "package": "lib", "version": "1.0.0",
-                               "day": 2}, "r1"),
-        ("feed", "/advisories", {"advisory_id": "A1", "ecosystem": "wren", "package": "lib",
-                                 "ranges": [{"introduced": None, "fixed": None}], "severity": 90,
-                                 "likelihood": 9, "day": 4}, "a1"),
-        ("scanner", "/deployments/d1/scans", {"day": 9, "packages": [
-            {"ecosystem": "wren", "package": "lib", "version": "1.0.0"}]}, "s1")]]
+    retries = [post(service, *request) for request in EARLIER_REQUESTS]
     assert [[r.status, r.body.decode()] for r in retries] == answers
     assert "requires" not in json.loads(answers[0][1])["release"]
     assert get(service, "/summary", "as_of=8")[0] == 422
     assert get(service, "/summary", "as_of=9")[1]["open_exposures"] == 1
     assert get(service, "/exposures", "as_of=9")[1]["exposures"][0]["via"] == ["lib"]
-    # A stage-3 export of it keeps the floor; a reset clears it.
+    # An export of it keeps the floor; a reset clears it.
     again = Service(str(tmp_path / "again.jsonl"))
     exported = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
     assert json.loads(exported)["format"] == "exposure-export/4"
@@ -214,3 +220,27 @@ def test_a_stage_2_export_imports_with_exact_retries_and_a_history_floor(tmp_pat
     reset(again)
     post(again, "feed", "/releases", {"package": "x", "version": "1.0.0", "day": 9}, "x")
     assert get(again, "/summary", "as_of=0")[0] == 200
+
+
+def test_a_stage_3_export_imports_with_exact_retries_and_late_floors(tmp_path):
+    """D-27: a stage-3 document keeps its history, but nothing may be dated back before its
+    end: neither a scan nor `known`."""
+    answers, document = earlier_quarter(tmp_path, 3)
+    service = Service(str(tmp_path / "s4.jsonl"))
+    assert service.handle(Request("POST", "/_test/import", "", {}, document)).status == 204
+    for restarted in (False, True):
+        if restarted:
+            service = Service(str(tmp_path / "s4.jsonl"))
+        retries = [post(service, *request) for request in EARLIER_REQUESTS]
+        assert [[r.status, r.body.decode()] for r in retries] == answers
+        assert "amended_day" not in json.loads(answers[1][1])["advisory"]
+        assert get(service, "/summary", "as_of=4")[0] == 200
+        assert get(service, "/summary", "as_of=9&known=8")[0] == 422
+        assert get(service, "/summary", "as_of=9&known=9")[1]["exploited_open"] == 1
+        late = post(service, "scanner", "/deployments/d1/scans", {"day": 8, "packages": []},
+                    f"late{restarted}")
+        assert (late.status, json.loads(late.body)["error"]["code"]) == (409, "stale_time")
+    record = post(service, "feed", "/advisories/A1/amendments", {"day": 10, "severity": 10}, "m")
+    assert json.loads(record.body)["advisory"]["amended_day"] == 10
+    on_time = post(service, "scanner", "/deployments/d1/scans", {"day": 9, "packages": []}, "s")
+    assert on_time.status == 200
