@@ -107,3 +107,24 @@ def seed():
     ok(post("/advisories", FEED, ADVISORY), 201)
     for deployment in ("d1", "d2"):
         ok(scan(deployment, {"libz": "1.0.0"}), 200)
+
+
+def amend(advisory_id="A1", token=FEED, **body):
+    return post(f"/advisories/{advisory_id}/amendments", token, body)
+
+
+def withdraw(advisory_id="A1", day=0, token=FEED, **kwargs):
+    return post(f"/advisories/{advisory_id}/withdrawal", token, {"day": day}, **kwargs)
+
+
+def accept(deployment="d1", advisory="A1", until=10, day=0, token=OPS, **kwargs):
+    return post("/acceptances", token, {"deployment_id": deployment, "advisory_id": advisory,
+                                        "until": until, "day": day}, **kwargs)
+
+
+def exposures(query="", token=OPS):
+    return ok(get(f"/exposures{query}", token), 200).json()["exposures"]
+
+
+def summary(query="", token=OPS):
+    return ok(get(f"/summary{query}", token), 200).json()

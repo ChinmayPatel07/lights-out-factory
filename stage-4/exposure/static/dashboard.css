@@ -69,6 +69,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 [data-testid="exposures"] .row { border-top: 1px solid var(--line); }
 .row.head { font-size: 0.875rem; font-weight: 600; color: var(--muted); }
 .none { color: var(--muted); }
+.note-inline { display: block; margin-top: var(--s1); font-size: 0.8125rem; color: var(--muted); }
 .badge { display: inline-block; padding: 0 var(--s2); border-radius: 999px; font-size: 0.875rem; font-weight: 600; background: var(--calm-bg); }
 .badge.exploited { background: var(--hot-bg); color: var(--hot); }
 .badge.overdue { background: var(--late-bg); color: var(--late); }

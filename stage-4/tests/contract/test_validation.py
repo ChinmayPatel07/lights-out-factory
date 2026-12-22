@@ -93,7 +93,8 @@ def test_advisory_accepted_shape_and_flag():
     body = {**ADVISORY, "advisory_id": "A.b:c_d-1", "package": "unreleased", "severity": 0,
             "likelihood": 1000, "ranges": [{"introduced": None, "fixed": None}] * 10, "day": 3}
     want = {k: v for k, v in body.items() if k != "day"}
-    want.update(ecosystem="plain", published_day=3, exploited_day=None)
+    want.update(ecosystem="plain", published_day=3, exploited_day=None, amended_day=None,
+                withdrawn_day=None)
     assert ok(post("/advisories", FEED, body), 201).json() == {"advisory": want}
     refused(post("/advisories", FEED, body), 409, "already_exists")
     path = f"/advisories/{body['advisory_id']}"

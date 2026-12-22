@@ -46,7 +46,7 @@ function clearRows() {
   byId("more").hidden = true;
 }
 
-function cell(label, value, testId, kind) {
+function cell(label, value, testId, kind, note) {
   const element = document.createElement("span");
   element.setAttribute("role", "cell");
   element.dataset.label = label;
@@ -55,6 +55,12 @@ function cell(label, value, testId, kind) {
   if (testId) content.dataset.testid = testId;
   if (kind) content.className = kind;
   element.append(content);
+  if (note) {
+    const small = document.createElement("small");
+    small.className = "note-inline";
+    small.textContent = note;
+    element.append(small);
+  }
   return element;
 }
 
@@ -73,7 +79,8 @@ function exposureRow(exposure) {
          exposure.via.length ? null : "none"),
     cell("Version", exposure.version, `${id}-version`),
     cell("Fix by day", exposure.fix_by, `${id}-due`),
-    cell("State", state, `${id}-state`, `badge ${state}`));
+    cell("State", state, `${id}-state`, `badge ${state}`,
+         exposure.accepted_until === null ? null : `accepted until day ${exposure.accepted_until}`));
   return row;
 }
 

@@ -45,11 +45,12 @@ def test_repeated_key_before_stale_and_state():
 
 
 def test_stale_before_state():
-    ok(release("1.0.0", day=5), 201)
-    refused(release("1.0.0", day=4), 409, "stale_time")
-    refused(scan("d1", {"ghost": "1.0.0"}, day=4), 409, "stale_time")
-    refused(post("/tokens", OPS, {"team_id": "t9", "token": "x", "day": 4}), 409, "stale_time")
-    refused(post("/tokens", OPS, {"role": "feed", "token": OPS, "day": 4}), 409, "stale_time")
+    ok(release("1.0.0", day=20), 201)
+    refused(release("1.0.0", day=19), 409, "stale_time")
+    refused(scan("d1", {"ghost": "1.0.0"}, day=5), 409, "stale_time")   # beyond the 14-day window
+    refused(scan("d1", {"ghost": "1.0.0"}, day=6), 409, "unknown_release")
+    refused(post("/tokens", OPS, {"team_id": "t9", "token": "x", "day": 19}), 409, "stale_time")
+    refused(post("/tokens", OPS, {"role": "feed", "token": OPS, "day": 19}), 409, "stale_time")
 
 
 def test_refusals_do_not_raise_the_day():
