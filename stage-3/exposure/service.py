@@ -1,7 +1,10 @@
 """The request pipeline: checks in the order of §4, retries (§12), and durable state (§2).
 
-One lock serialises every request, so each sees and leaves a consistent state, and a change is in
-the journal on disk before anyone can observe it.
+Two locks. The write lock serialises the requests that may change the state (every POST), so
+each decides on a consistent state; nothing else changes the state. The state lock is held by
+reads, and by a change only while it applies its event, builds its answer and writes it to the
+journal: a change is on disk before anyone can observe it, and a read never waits for a plan
+being worked out, since working it out only reads the state.
 """
 
 import gc
@@ -88,7 +91,8 @@ def _replay(lines: list[str]) -> State:
 
 class Service:
     def __init__(self, journal_path: str):
-        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._journal = Journal(journal_path)
         lines = self._journal.load()
         self._state = replay(lines)
@@ -106,8 +110,12 @@ class Service:
             if page is not None:  # the dashboard needs no token and no state
                 return Response(200, page[1], page[0])
         try:
-            with self._lock:
-                answer = self._route(request)
+            if request.method == "GET":
+                with self._state_lock:
+                    answer = self._route(request)
+            else:
+                with self._write_lock:
+                    answer = self._route(request)
             if isinstance(answer, Response):
                 return answer
             # A read's payload is built fresh for this request, so it is encoded after the lock
@@ -175,23 +183,26 @@ class Service:
                 raise conflict("idempotency_key_reuse",
                                "this key was used with another request")
             return Response(stored.status, stored.response.encode("utf-8"))
-        event = None
+        event = refusal = None
         try:
             if body["day"] < state.highest_day:
                 raise conflict("stale_time", f"day {body['day']} is before day "
                                              f"{state.highest_day}")
-            event = route.decide(state, caller, params, body)
-            state.apply(event)
-            status, response = handlers.respond_event(state, event)
+            event = route.decide(state, caller, params, body)  # reads only; may take long
         except ApiError as error:
-            status, response = error.status, encode(error.body())
-        stored = StoredResponse(request.path, canonical, status, response)
-        state.remember(caller, key, stored)
-        journalled = None if event is not None else response  # replay rebuilds an acceptance
-        # As encode({"e": event, "i": ...}), reusing the event's text where a handler has it.
-        self._record("".join(('{"e":', "null" if event is None else handlers.event_text(state, event),
-                              ',"i":', encode([caller, key, request.path, canonical, status,
-                                               journalled]), "}")))
+            refusal = error
+        with self._state_lock:
+            if refusal is None:
+                state.apply(event)
+                status, response = handlers.respond_event(state, event)
+            else:
+                status, response = refusal.status, encode(refusal.body())
+            state.remember(caller, key, StoredResponse(request.path, canonical, status, response))
+            journalled = None if event is not None else response  # replay rebuilds an acceptance
+            # As encode({"e": event, "i": ...}), reusing the event's text where a handler has it.
+            self._record("".join((
+                '{"e":', "null" if event is None else handlers.event_text(state, event), ',"i":',
+                encode([caller, key, request.path, canonical, status, journalled]), "}")))
         return Response(status, response.encode("utf-8"))
 
     def _record(self, line: str) -> None:
@@ -199,9 +210,10 @@ class Service:
         self._exporter.add(line)
 
     def _start_over(self, lines: list[str], state: State | None) -> None:
-        self._journal.rewrite(lines)
-        self._exporter = transfer.Exporter(lines)
-        self._state = state
+        with self._state_lock:
+            self._journal.rewrite(lines)
+            self._exporter = transfer.Exporter(lines)
+            self._state = state
 
     # ---- test endpoints -------------------------------------------------------------------
 

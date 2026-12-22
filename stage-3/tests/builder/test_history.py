@@ -3,6 +3,7 @@ and `via` agrees with a direct reading of the definition."""
 import json
 import random
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -190,3 +191,33 @@ def test_plans_after_a_restart_are_the_same_with_or_without_the_prewarm(tmp_path
                  for service in (warm, cold)]
         assert plans[0] == plans[1]
         day += 1
+
+
+def test_reads_do_not_wait_for_a_plan_being_worked_out(tmp_path, monkeypatch):
+    service = Service(str(tmp_path / "journal.jsonl"))
+    random_quarter(service, random.Random(7), 60)
+    day = service._state.highest_day  # pylint: disable=protected-access
+    planning, release = threading.Event(), threading.Event()
+    real_plan = handlers.plan
+
+    def slow_plan(*args):
+        planning.set()
+        release.wait(10)
+        return real_plan(*args)
+
+    monkeypatch.setattr(handlers, "plan", slow_plan)
+    planned = []
+    worker = threading.Thread(target=lambda: planned.append(
+        call(service, "ops", "POST", "/plans", {"day": day + 1, "slots": 3})))
+    worker.start()
+    try:
+        assert planning.wait(10)
+        for path, query in [("/summary", f"as_of={day}"), ("/exposures", f"as_of={day}"),
+                            ("/summary", ""), ("/deployments/d1", "")]:
+            assert call(service, "ops", "GET", path, query=query)[0] == 200, path
+        assert worker.is_alive()  # every read above finished while the plan was still waiting
+    finally:
+        release.set()
+        worker.join(10)
+    assert planned[0][0] == 201
+    assert call(service, "ops", "GET", "/summary")[1]["day"] == day + 1
