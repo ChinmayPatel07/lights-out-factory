@@ -204,8 +204,10 @@ class Oracle:
         return (sum(k[0] == "plain" for k, _ in pairs)
                 + len({(k, v) for k, v in pairs if k[0] != "plain"}))
 
-    def check_plan(self, day, slots, upgrades):
-        """Rules 3 and 4 as stage 3 has them; rule 4 by trying every set of one deployment."""
+    def check_plan(self, day, slots, upgrades, mode="both"):
+        """Rules 3 and 4 as stage 3 has them. Rule 4 by trying every set of one deployment
+        ("exhaustive"), or by mending broken requirements as world_3 does, which is exact and
+        scales to rings ("mend"); "both" runs both and requires them to agree."""
         moves, pairs = {}, []
         for u in upgrades:
             d, key, version = u["deployment_id"], (u["ecosystem"], u["package"]), u["version"]
@@ -228,7 +230,16 @@ class Oracle:
         assert used <= slots, f"{used} slots used of {slots}"
         if used < slots:
             for d, a in self.open:
-                extra = self.closing_set(d, a, day, moves.get(d, {}), pairs, slots)
+                args = (d, a, day, moves.get(d, {}), pairs, slots)
+                found = {}
+                if mode in ("exhaustive", "both"):
+                    found["exhaustive"] = self.closing_set(*args)
+                if mode in ("mend", "both"):
+                    found["mend"] = self.closing_set_mend(*args)
+                if mode == "both":
+                    assert (found["exhaustive"] is None) == (found["mend"] is None), \
+                        f"my two searches disagree about {d} {a}: {found}"
+                extra = next(iter(found.values()))
                 assert extra is None, (f"rule 4: {used}/{slots} used but {d} could add {extra} "
                                        f"to close {a}; plan has {moves.get(d, {})}")
 
@@ -251,6 +262,46 @@ class Oracle:
                 if (self.cost(pairs + list(extra.items())) <= slots
                         and self.broken(d, {**moved, **extra}) is None):
                     return extra
+        return None
+
+    def closing_set_mend(self, d, a, day, moved, pairs, slots):
+        """The same question by mending: a requirement left broken is mended by moving the
+        required package into its range or the requiring one to a newer release, each package
+        once; a solution's packages are always among those choices."""
+        dep, adv = self.deployments[d], self.advisories[a]
+        key = adv["key"]
+        if day % 7 not in dep["windows"] or self.frozen(d, day) or key in moved:
+            return None
+        running, seen = dep["packages"], set()
+
+        def newer(k):
+            return [v for v in self.targets(k, running[k]) if k in running and k not in moved]
+
+        def search(chosen):
+            token = frozenset(chosen.items())
+            if token in seen:
+                return None
+            seen.add(token)
+            if self.cost(pairs + list(chosen.items())) > slots:
+                return None
+            problem = self.broken(d, {**moved, **chosen})
+            if problem is None:
+                return dict(chosen)
+            holder, _, needed, wanted = problem
+            options = [(needed, v) for v in newer(needed) if needed not in chosen
+                       and inside(needed[0], v, [wanted])] if needed in running else []
+            options += [(holder, v) for v in newer(holder) if holder not in chosen]
+            for k, v in options:
+                found = search({**chosen, k: v})
+                if found:
+                    return found
+            return None
+
+        for first in self.targets(key, running[key]):
+            if not inside(key[0], first, adv["ranges"]):
+                found = search({key: first})
+                if found:
+                    return found
         return None
 
     # -- expected reads ----------------------------------------------------

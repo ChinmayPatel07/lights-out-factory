@@ -12,8 +12,8 @@ from v_oracle import Oracle, key_of
 class Twin:
     """The service and the reference model, told the same things; each answer is compared."""
 
-    def __init__(self, api, deployments):
-        self.api, self.o = api, Oracle(deployments)
+    def __init__(self, api, deployments, mode="both"):
+        self.api, self.o, self.mode = api, Oracle(deployments), mode
         api.reset(deployments=deployments)
 
     def release(self, package, version, day=0, requires=()):
@@ -44,7 +44,7 @@ class Twin:
         r = self.api.plan(day, slots)
         assert r.status == 201, r
         upgrades = r.body["plan"]["upgrades"]
-        self.o.check_plan(day, slots, upgrades)
+        self.o.check_plan(day, slots, upgrades, self.mode)
         return {(u["deployment_id"], u["ecosystem"], u["package"]): u["version"] for u in upgrades}
 
     def check(self, as_of=None):
@@ -535,3 +535,34 @@ def test_a_request_on_the_floor_day_is_part_of_it(box):
     assert new.scan("d1", {}, 12).status == 200
     assert new.get("/deployments/d1?as_of=12").body["deployment"]["packages"] == []
     assert all(e["deployment_id"] != "d1" for e in new.exposures(as_of=12))
+
+
+def ring(api, seed):
+    """Packages that require one another in a ring, version band by version band, so that a
+    fix means moving the whole ring; rule 4 checked by mending (exact, and it scales)."""
+    rng = random.Random(seed)
+    n, versions = rng.randrange(4, 9), rng.randrange(3, 7)
+    eco = rng.choice(("plain", "wren"))
+    t = Twin(api, [(f"d{i}", "t1", rng.randrange(1, 6), list(range(7))) for i in range(1, 4)],
+             "mend")
+    names = [f"{eco}/r{i}" for i in range(n)]
+    for k in range(1, versions + 1):
+        for i, name in enumerate(names):
+            t.release(name, f"{k}.0.0", 0, [(names[(i + 1) % n].split("/")[1],
+                                              f"{k}.0.0", f"{k + 1}.0.0")]
+                      + ([(names[(i + 2) % n].split("/")[1], f"{k}.0.0", None)]
+                         if rng.random() < .3 else []))
+    for d in t.o.deployments:
+        low = rng.randrange(1, versions)
+        t.scan(d, {name: f"{rng.randrange(1, low + 1)}.0.0" for name in names
+                   if rng.random() < .85}, 0)
+    for i in range(rng.randrange(1, 4)):
+        t.advisory(f"A{i}", rng.choice(names), [(None, f"{rng.randrange(2, versions + 1)}.0.0")], 0)
+    for day, slots in enumerate((n - 1, n, n + 1, 2 * n, 3 * n, 1, 100)):
+        t.plan(day, slots)
+        t.check(day)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_rings_that_must_move_together(api, seed):
+    ring(api, seed)
