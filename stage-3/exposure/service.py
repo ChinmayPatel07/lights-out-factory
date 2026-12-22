@@ -60,7 +60,12 @@ def replay(lines: list[str]) -> State | None:
         return None
     gc.disable()  # replay only adds objects; cycle collection would rescan them over and over
     try:
-        return _replay(lines)
+        state = _replay(lines)
+        # The replayed state lives on; keep it out of later collections, whose first full pass
+        # would otherwise stall the next request for the whole heap. It holds no cycles, so
+        # dropping it later (reset, import) still frees it by reference counting.
+        gc.freeze()
+        return state
     finally:
         gc.enable()
 
@@ -96,7 +101,12 @@ class Service:
                 return Response(200, page[1], page[0])
         try:
             with self._lock:
-                return self._route(request)
+                answer = self._route(request)
+            if isinstance(answer, Response):
+                return answer
+            # A read's payload is built fresh for this request, so it is encoded after the lock
+            # is released, while other requests go ahead.
+            return Response(200, encode(answer).encode("utf-8"))
         except ApiError as error:
             return error_response(error)
         except Exception:  # pylint: disable=broad-exception-caught
@@ -106,7 +116,8 @@ class Service:
 
     # ---- routing --------------------------------------------------------------------------
 
-    def _route(self, request: Request) -> Response:
+    def _route(self, request: Request) -> Response | dict:
+        """The response to a change or test endpoint, or the payload a read returns."""
         path = request.path
         if (request.method, path) == ("GET", "/health"):
             return Response(200, b'{"status":"ok"}')
@@ -129,8 +140,7 @@ class Service:
         if route.read is not None:
             query = {name: values[0] for name, values in
                      parse_qs(request.query, keep_blank_values=True).items()}
-            return Response(200, encode(route.read(self._state, caller, params, query))
-                            .encode("utf-8"))
+            return route.read(self._state, caller, params, query)
         return self._change(route, request, caller, params)
 
     def _caller(self, request: Request) -> str:
