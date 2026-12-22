@@ -541,7 +541,7 @@ def ring(api, seed):
     """Packages that require one another in a ring, version band by version band, so that a
     fix means moving the whole ring; rule 4 checked by mending (exact, and it scales)."""
     rng = random.Random(seed)
-    n, versions = rng.randrange(4, 9), rng.randrange(3, 7)
+    n, versions = rng.randrange(4, 13), rng.randrange(3, 8)
     eco = rng.choice(("plain", "wren"))
     t = Twin(api, [(f"d{i}", "t1", rng.randrange(1, 6), list(range(7))) for i in range(1, 4)],
              "mend")
