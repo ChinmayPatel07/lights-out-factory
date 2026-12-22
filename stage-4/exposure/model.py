@@ -71,8 +71,9 @@ class PlanInput:  # pylint: disable=too-many-instance-attributes
     slots: int
     deployments: Mapping[str, Deployment]
     releases: Mapping[Package, Sequence[VersionKey]]  # ascending; yanked releases left out
-    advisories: Mapping[str, Advisory]
-    exposures: Mapping[str, Sequence[Exposure]]  # per deployment; absent when it has none
+    advisories: Mapping[str, Advisory]  # as they stand on `day`; withdrawn ones left out
+    # Open exposures per deployment, but those accepted on `day`; absent when it has none.
+    exposures: Mapping[str, Sequence[Exposure]]
     frozen: frozenset[str]  # deployments frozen on `day`: no upgrade for them
     # package -> released version (yanked too, D-20) -> what it requires; () for nothing. A
     # package's mapping is replaced, not changed, when the package gets a release.

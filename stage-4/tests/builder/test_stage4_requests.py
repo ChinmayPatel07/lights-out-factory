@@ -198,3 +198,24 @@ def test_a_late_scan_behind_a_later_closing_scan_reopens_the_days_between(servic
         assert summary["open_exposures"] == len(listed) == (2 if 21 <= day <= 24 else 1), day
         risk[day] = summary["risk"]
     assert risk[20] == risk[25] == risk[29] < risk[21] == risk[24]
+
+
+def test_plans_leave_out_accepted_exposures_and_withdrawn_advisories(service):
+    """Rule 4 skips an exposure on the days it is accepted (§ Accepted risk); a withdrawn
+    advisory exposes nothing, so a plan does not read it."""
+    post(service, "feed", "/advisories", {
+        "advisory_id": "A2", "package": "libz", "ranges": [{"introduced": None, "fixed": "1.1.0"}],
+        "severity": 10, "likelihood": 1, "day": 3}, "a2")
+    post(service, "t1", "/acceptances",
+         {"deployment_id": "d1", "advisory_id": "A1", "until": 6, "day": 3}, "acc")
+    read = service._state.plan_input  # pylint: disable=protected-access
+    assert [e.advisory_id for e in read(4, 1).exposures["d1"]] == ["A2"]
+    assert [e.advisory_id for e in read(7, 1).exposures["d1"]] == ["A1", "A2"]  # expired
+    assert [e.advisory_id for e in read(6, 1).exposures["d1"]] == ["A2"]
+    post(service, "feed", "/advisories/A2/withdrawal", {"day": 6}, "w2")
+    planned = read(6, 1)
+    assert "d1" not in planned.exposures and sorted(planned.advisories) == ["A1"]
+    status, body = post(service, "ops", "/plans", {"day": 6, "slots": 1}, "p6")
+    assert (status, body["plan"]["upgrades"]) == (201, [])
+    assert len(post(service, "ops", "/plans", {"day": 7, "slots": 1}, "p7")[1]["plan"]
+               ["upgrades"]) == 1

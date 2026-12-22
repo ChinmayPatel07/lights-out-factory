@@ -168,8 +168,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self._plan_deployments: dict[str, Deployment] = {}
         for deployment_id in self.deployments:
             self._refresh_plan_deployment(deployment_id)
+        self._plan_advisories: dict[str, Advisory] = {}  # withdrawn ones left out
+        # Open exposures per deployment, but those accepted on `_plan_day` (stage 4). A
+        # deployment with acceptances is refreshed whenever a plan's day differs.
         self._plan_exposures: dict[str, tuple[Exposure, ...]] = {}
         self._stale_plan_exposures: set[str] = set()
+        self._accepting: set[str] = set()
+        self._plan_day: int | None = None
         self.plan_memo = Memo()
 
     # ---- tokens ---------------------------------------------------------------------------
@@ -270,11 +275,11 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         package = event_package(event)
         ranges = tuple(range_of(package[0], r) for r in event["ranges"])
         advisory_id = event["advisory_id"]
-        self.advisories[advisory_id] = Advisory(advisory_id, package, ranges, event["severity"],
-                                                event["likelihood"], event["day"], None)
         self.advisory_logs[advisory_id] = AdvisoryLog(
             self._moment, [self._moment], [ranges], [event["severity"]],
             [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in event["ranges"]])
+        self._set_advisory(Advisory(advisory_id, package, ranges, event["severity"],
+                                    event["likelihood"], event["day"], None))
         self.advisories_by_package.setdefault(package, []).append(advisory_id)
         self._reweigh(self._running_pairs(advisory_id), self._moment)
 
@@ -291,7 +296,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if "ranges" in event:
                 log.texts = [{"introduced": r["introduced"], "fixed": r["fixed"]}
                              for r in event["ranges"]]
-            self.advisories[advisory_id] = replace(advisory, ranges=ranges, severity=severity)
+            self._set_advisory(replace(advisory, ranges=ranges, severity=severity))
 
         self._reweigh(self._running_pairs(advisory_id), self._moment, amend)
 
@@ -302,9 +307,18 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         def withdraw() -> None:
             log.change(self._moment, None, advisory.severity)
             log.withdrawn_day = event["day"]
-            self.advisories[advisory_id] = replace(advisory, ranges=())
+            self._set_advisory(replace(advisory, ranges=()))
 
         self._reweigh(self._running_pairs(advisory_id), self._moment, withdraw)
+
+    def _set_advisory(self, advisory: Advisory) -> None:
+        """An advisory as it stands now; plans read only those not withdrawn."""
+        advisory_id = advisory.advisory_id
+        self.advisories[advisory_id] = advisory
+        if self.advisory_logs[advisory_id].withdrawn_day is None:
+            self._plan_advisories[advisory_id] = advisory
+        else:
+            self._plan_advisories.pop(advisory_id, None)
 
     def _running_pairs(self, advisory_id: str) -> list[Pair]:
         package = self.advisories[advisory_id].package
@@ -322,8 +336,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         before = [[self._weight(pair, snapshot.day) for pair in pairs] for snapshot in snapshots]
         live = [self._weight(pair, self.highest_day) for pair in pairs]
         log.exploited_day, log.flagged_at = exploited_day, self.position
-        self.advisories[advisory_id] = replace(self.advisories[advisory_id],
-                                               exploited_day=exploited_day)
+        self._set_advisory(replace(self.advisories[advisory_id], exploited_day=exploited_day))
         for snapshot, weights in zip(snapshots, before):
             for pair, old in zip(pairs, weights):
                 new = self._weight(pair, snapshot.day)
@@ -379,6 +392,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         pair = (event["deployment_id"], event["advisory_id"])
         self._reweigh([pair], None, lambda: self.acceptances.setdefault(pair, []).append(
             (event["day"], event["until"])))
+        self._accepting.add(pair[0])
         self._stale_plan_exposures.add(pair[0])
 
     def _apply_token(self, event: dict) -> None:
@@ -687,18 +701,23 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def plan_input(self, day: int, slots: int) -> PlanInput:
         """What a plan reads. The mappings are live read-only views, valid during the call."""
+        if day != self._plan_day:
+            self._plan_day = day
+            self._stale_plan_exposures |= self._accepting
         for deployment_id in self._stale_plan_exposures:
-            open_ids = self._open_by_deployment.get(deployment_id)
-            if open_ids:
-                self._plan_exposures[deployment_id] = tuple(
-                    self.exposures[(deployment_id, a)] for a in sorted(open_ids))
+            exposures = tuple(self.exposures[(deployment_id, a)]
+                              for a in sorted(self._open_by_deployment.get(deployment_id, ()))
+                              if self.accepted_until((deployment_id, a), day) is None)
+            if exposures:
+                self._plan_exposures[deployment_id] = exposures
             else:
                 self._plan_exposures.pop(deployment_id, None)
         self._stale_plan_exposures.clear()
         frozen = frozenset(deployment_id for deployment_id, spans in self.freezes.items()
                            if any(start <= day <= end for start, end in spans))
         return PlanInput(day, slots, MappingProxyType(self._plan_deployments),
-                         MappingProxyType(self._installable), MappingProxyType(self.advisories),
+                         MappingProxyType(self._installable),
+                         MappingProxyType(self._plan_advisories),
                          MappingProxyType(self._plan_exposures), frozen,
                          MappingProxyType(self.requirements))
 
