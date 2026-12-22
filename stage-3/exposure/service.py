@@ -1,7 +1,7 @@
 """The request pipeline: checks in the order of §4, retries (§12), and durable state (§2).
 
-Two locks. The write lock serialises the requests that may change the state (every POST), so
-each decides on a consistent state; nothing else changes the state. The state lock is held by
+Writes (every POST) run one at a time, in the order of writeorder (D-23), so each decides on a
+consistent state; nothing else changes the state. The state lock is held by
 reads, and by a change only while it applies its event, builds its answer and writes it to the
 journal: a change is on disk before anyone can observe it, and a read never waits for a plan
 being worked out, since working it out only reads the state.
@@ -14,7 +14,7 @@ import traceback
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote
 
-from . import handlers, static, transfer
+from . import handlers, static, transfer, writeorder
 from .errors import ApiError, conflict, invalid, not_found
 from .journal import Journal
 from .jsontext import encode
@@ -35,6 +35,17 @@ class Response:
     status: int
     body: bytes = b""
     content_type: str = "application/json"
+
+
+def plan_day(request: Request) -> int | None:
+    """The day a write asks to plan, or None when it is not a well-formed plan request."""
+    if request.path != "/plans":
+        return None
+    try:
+        day = json.loads(request.body).get("day")
+    except (ValueError, AttributeError, RecursionError):
+        return None
+    return day if type(day) is int else None  # pylint: disable=unidiomatic-typecheck
 
 
 def error_response(error: ApiError) -> Response:
@@ -91,7 +102,7 @@ def _replay(lines: list[str]) -> State:
 
 class Service:
     def __init__(self, journal_path: str):
-        self._write_lock = threading.Lock()
+        self._writes = writeorder.WriteQueue()
         self._state_lock = threading.Lock()
         self._journal = Journal(journal_path)
         lines = self._journal.load()
@@ -114,7 +125,7 @@ class Service:
                 with self._state_lock:
                     answer = self._route(request)
             else:
-                with self._write_lock:
+                with self._writes.turn(plan_day(request)):
                     answer = self._route(request)
             if isinstance(answer, Response):
                 return answer

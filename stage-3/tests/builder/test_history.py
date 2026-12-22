@@ -233,3 +233,68 @@ def test_a_plan_repeated_from_the_planner_cache_reads_as_one_worked_out_afresh(t
     assert answers[0]["upgrades"] and answers[0]["upgrades"] == answers[1]["upgrades"]
     restarted = Service(str(path))
     assert restarted._state.plans == service._state.plans  # pylint: disable=protected-access
+
+
+def test_waiting_plans_run_highest_day_first_and_answer_as_a_serial_order(tmp_path, monkeypatch):
+    """D-23: with writes waiting, a plan at the head gives way to a later-day plan waiting next to
+    it, never to one behind another write; the answers and the journal are those of that order."""
+    path = tmp_path / "journal.jsonl"
+    service = Service(str(path))
+    random_quarter(service, random.Random(5), 60)
+    base = service._state.highest_day  # pylint: disable=protected-access
+    holding, release = threading.Event(), threading.Event()
+    real_plan = handlers.plan
+
+    def plan_held_once(*args):
+        if not holding.is_set():
+            holding.set()
+            release.wait(10)
+        return real_plan(*args)
+
+    monkeypatch.setattr(handlers, "plan", plan_held_once)
+
+    def plan(day):
+        return "ops", "/plans", {"day": base + day, "slots": 4}
+
+    def release_at(day):
+        return "feed", "/releases", {"package": "late", "version": f"{day}.0.0", "day": base + day}
+
+    first = plan(1)
+    waiting = [plan(5), plan(2), release_at(6), plan(9), plan(7), plan(9)]
+    answers = {}
+
+    def send(index, request):
+        caller, where, body = request
+        answer = service.handle(Request("POST", where, "", {
+            "authorization": "Bearer " + TOKENS[caller], "idempotency-key": f"k{index}"},
+            json.dumps(body).encode()))
+        answers[index] = (answer.status, answer.body)
+
+    threads = [threading.Thread(target=send, args=(0, first))]
+    threads[0].start()
+    assert holding.wait(10)
+    for index, request in enumerate(waiting, 1):
+        threads.append(threading.Thread(target=send, args=(index, request)))
+        threads[-1].start()
+        while service._writes.waiting() < index:  # pylint: disable=protected-access
+            pass
+    release.set()
+    for thread in threads:
+        thread.join(10)
+
+    ran = [0, 1, 2, 3, 4, 6, 5]  # plan 5 before plan 2; the release keeps its place; then 9, 9, 7
+    assert [answers[i][0] for i in ran] == [201, 201, 409, 201, 201, 409, 409]
+    serial = Service(str(tmp_path / "serial.jsonl"))
+    random_quarter(serial, random.Random(5), 60)
+    monkeypatch.setattr(handlers, "plan", real_plan)
+    everything = [first] + waiting
+    for index in ran:
+        caller, where, body = everything[index]
+        answer = serial.handle(Request("POST", where, "", {
+            "authorization": "Bearer " + TOKENS[caller], "idempotency-key": f"k{index}"},
+            json.dumps(body).encode()))
+        assert (answer.status, answer.body) == answers[index], index
+    assert path.read_text().splitlines()[-7:] == \
+        (tmp_path / "serial.jsonl").read_text().splitlines()[-7:]
+    restarted = Service(str(path))
+    assert restarted._state.plans == serial._state.plans  # pylint: disable=protected-access
