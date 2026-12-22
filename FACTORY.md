@@ -81,10 +81,13 @@ That run reached `claimed stage: 1` in both host and isolated mode with no human
 | Measure | Value |
 |---|---|
 | Delivery time, dispatch to stop | Dec 20 10:30 PM to Dec 22 10:38 AM ET; stage 3 accepted Dec 22 3:08 AM. About 6 hours of seat work; the rest was waiting on plan usage limits (see interruptions) |
-| Cost | About $149 API-equivalent as shown by Band, run on a Claude Pro plan; tokens by model in `usage.json` |
-| Handoffs by @handle | See the handoff matrix in `docs/xray.html` |
-| Rejections / acceptances | Stages 1, 2 and 3 accepted; at least 9 revisions rejected or failed early checks (table above) |
-| Commits by seat | See `docs/xray.html` and `git log` |
+| Delivery time, first to last seat message | 36 h 06 m (from `docs/xray.html`) |
+| Output tokens by model (`usage.json`) | claude-sonnet-5-5: 3,128,824 in 9 sessions; claude-opus-5-5: 529,615 in 1 session |
+| Cost | About $149 API-equivalent as shown by Band, run on a Claude Pro plan |
+| Handoffs by @handle | 423 (matrix in `docs/xray.html`) |
+| Rejections / acceptances | 13 rejections, 4 acceptances (stages 1–3 accepted; stage 4 had no verdict) |
+| Commits | 109 |
+| Messages / tool calls by seat | lead 46 / 659; builder 38 / 1,516; optimizer 30 / 3,118; verifier 39 / 1,057; designer 14 / 311 |
 
 ### Interruptions in the submitted run
 
