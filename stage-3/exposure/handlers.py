@@ -242,6 +242,12 @@ def decide_plan(state: State, caller: str, params: dict, body: dict) -> dict:  #
             "upgrades": [state.upgrade_view(u) for u in upgrades]}
 
 
+def prewarm_planner(state: State) -> None:
+    """Fill the planner's memo for a replayed state before serving, so the first plans after a
+    restart do not pay for it. The memo is keyed by content, so plans come out the same."""
+    plan(state.plan_input(state.highest_day, 1000), state.plan_memo)
+
+
 def respond_plan(state: State, event: dict) -> tuple[int, str]:
     return 201, '{"plan":' + state.plans[event["day"]] + "}"
 

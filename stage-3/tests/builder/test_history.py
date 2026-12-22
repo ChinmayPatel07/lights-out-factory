@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 # pylint: disable=wrong-import-position
+from exposure import handlers
 from exposure.service import Request, Service, replay
 
 TOKENS = {"feed": "feed-tok", "scanner": "scan-tok", "ops": "ops-tok"}
@@ -173,3 +174,19 @@ def test_as_of_reaches_a_huge_highest_day(tmp_path):
     assert call(service, "ops", "GET", "/summary", query=f"as_of={huge}")[1]["day"] == huge
     assert call(service, "ops", "GET", "/summary", query=f"as_of={huge - 1}")[1]["day"] == huge - 1
     assert call(service, "ops", "GET", "/summary", query=f"as_of={huge + 1}")[0] == 422
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_plans_after_a_restart_are_the_same_with_or_without_the_prewarm(tmp_path, monkeypatch,
+                                                                        seed):
+    path = tmp_path / "journal.jsonl"
+    random_quarter(Service(str(path)), random.Random(seed), 120)
+    warm = Service(str(path))
+    monkeypatch.setattr(handlers, "prewarm_planner", lambda state: None)
+    cold = Service(str(path))
+    day = warm._state.highest_day + 1  # pylint: disable=protected-access
+    for slots in (1000, 2, 0):
+        plans = [call(service, "ops", "POST", "/plans", {"day": day, "slots": slots})
+                 for service in (warm, cold)]
+        assert plans[0] == plans[1]
+        day += 1

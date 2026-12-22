@@ -93,6 +93,12 @@ class Service:
         lines = self._journal.load()
         self._state = replay(lines)
         self._exporter = transfer.Exporter(lines)
+        # Only on restart: an import must finish within its own limit and stays lazy.
+        if self._state is not None:
+            try:
+                handlers.prewarm_planner(self._state)
+            except Exception:  # pylint: disable=broad-exception-caught
+                traceback.print_exc()  # a cold memo is slower, never wrong: keep starting
 
     def handle(self, request: Request) -> Response:
         if request.method == "GET":
