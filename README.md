@@ -38,4 +38,4 @@ Follow `stage-N/RUN.md`. Each stage folder is a complete service on its own.
 
 Chinmay Patel
 
-Deck: [](docs/deck.pdf). Factory X-ray: [](docs/xray.html). Room log: . Token usage: .
+Deck: [docs/deck.pdf](docs/deck.pdf). Factory X-ray: [docs/xray.html](docs/xray.html). Room log: `room.json`. Token usage: `usage.json`.
