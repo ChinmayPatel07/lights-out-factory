@@ -104,6 +104,7 @@ class Rules:
         self._edges: dict[tuple[Package, Package], tuple[int, int, Edge | None]] = {}
         self._pairs: dict[tuple[Package, Package], tuple[int, int, list[int]]] = {}
         self._columns: dict[tuple, tuple[int, int, int]] = {}
+        self._tables: dict[tuple, tuple[int, int, list[int]]] = {}
         self._rows: dict[tuple, tuple[int, int, int]] = {}
         self._present: dict[tuple, int] = {}
         self._near: dict[Package, tuple[Package, ...]] = {}
@@ -205,11 +206,30 @@ class Rules:
         if found is None or found[0] != a.stamp or found[1] != b.stamp:
             there = b.of(running).get(k)
             mask = a.full if there is None else a.within(there)
-            for i, needs in enumerate(a.ranges):
-                bounds = needs.get(q)
-                if bounds is not None and not bounds.contains(running):
-                    mask &= ~(1 << i)
+            edge = self.edge(k, q)
+            if edge is not None:
+                at = b.index.get(running)
+                if at is not None:      # one of its releases: which of k's releases accept it
+                    mask &= edge.accepted[at]
+                else:                   # yanked, or unknown
+                    for i, needs in enumerate(a.ranges):
+                        bounds = needs.get(q)
+                        if bounds is not None and not bounds.contains(running):
+                            mask &= ~(1 << i)
             found = self._columns[k, q, running] = (a.stamp, b.stamp, mask)
+        return found[2]
+
+    def table(self, k: Package, q: Package, running_q: VersionKey) -> list[int]:
+        """Per release i of k: the mask of q's values (releases, and bit n for staying where it
+        runs, `running_q`) that can go with k moved to release i."""
+        a, b = self.info(k), self.info(q)
+        found = self._tables.get((k, q, running_q))
+        if found is None or found[0] != a.stamp or found[1] != b.stamp:
+            column = self.column(k, q, running_q)
+            stay = 1 << b.n
+            masks = self.pair(k, q) if (q in a.forward or k in b.forward) else [b.full] * a.n
+            found = self._tables[k, q, running_q] = (a.stamp, b.stamp, [
+                mask | stay if column >> i & 1 else mask for i, mask in enumerate(masks)])
         return found[2]
 
     def present(self, package: Package, there: Mapping) -> int:
@@ -276,7 +296,7 @@ class Rules:
         order = [target]
         seen = {target}
         for package in order:
-            for q in sorted(self.near(package)):
+            for q in self.near(package):
                 if q in running and q not in seen:
                     seen.add(q)
                     if q not in fixed:
@@ -316,11 +336,7 @@ class Rules:
     def rows_of(self, k: Package, i: int, q: Package, running_q: VersionKey) -> int:
         """With k moved to release i: the mask of q's values (releases, and bit n for staying
         where it runs, `running_q`) that can go with it."""
-        a, b = self.info(k), self.info(q)
-        mask = self.pair(k, q)[i] if (q in a.forward or k in b.forward) else b.full
-        if (self.column(k, q, running_q) >> i) & 1:
-            mask |= 1 << b.n
-        return mask
+        return self.table(k, q, running_q)[i]
 
     def _search(self, running, variables, stay, fixed_at, bought, limit, nodes):
         """Assign every package that cannot stay as it is, within `limit` slots; the moves,
@@ -328,24 +344,27 @@ class Rules:
         nodes[0] -= 1
         if nodes[0] < 0:
             return None
-        forced = [(variables[k].bit_count(), k) for k in variables
-                  if k not in fixed_at and not variables[k] & stay[k]]
-        if not forced:
+        best = None
+        for k, mask in variables.items():
+            if not mask & stay[k] and k not in fixed_at:
+                found = mask.bit_count(), k
+                if best is None or found < best:
+                    best = found
+        if best is None:
             return {}
-        _, package = min(forced)
+        package = best[1]
         a = self.info(package)
-        mask = variables[package]
+        mask = variables[package] & a.full
         values = []
         while mask:
-            low = mask & -mask
-            mask ^= low
-            i = low.bit_length() - 1
-            if i < a.n:
-                values.append(i)
-        values.sort(reverse=True)
+            i = mask.bit_length() - 1       # newer releases first
+            values.append(i)
+            mask ^= 1 << i
         taken = bought.get(package, ()) if shares_slots(package) else ()
         if taken:
             values.sort(key=lambda i: a.releases[i] not in taken)
+        tables = [(q, self.table(package, q, running[q])) for q in self.near(package)
+                  if q in variables]
         tried = set()
         for i in values:
             price = 0 if a.releases[i] in taken else 1
@@ -353,13 +372,12 @@ class Rules:
                 continue
             narrowed = {}
             signature = []
-            for q in self.near(package):
-                if q in variables:
-                    kept = variables[q] & self.rows_of(package, i, q, running[q])
-                    if not kept:
-                        break
-                    narrowed[q] = kept
-                    signature.append(kept)
+            for q, table in tables:
+                kept = variables[q] & table[i]
+                if not kept:
+                    break
+                narrowed[q] = kept
+                signature.append(kept)
             else:
                 signature = tuple(signature)
                 if signature in tried:

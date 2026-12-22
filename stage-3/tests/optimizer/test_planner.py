@@ -1,5 +1,6 @@
-"""The planner against rules 3 and 4 on random small states, and on the two shapes that matter
-most in stage 3: a pair that only a set of upgrades closes, and a cohort's bundle.
+"""The planner against rules 3 and 4 on random small states, and on the shapes that matter most
+in stage 3: a pair that only a set of upgrades closes, a cohort's bundle, and the verifier's
+densest fleet at full volume, which no budget of search may cut short.
 
 Every plan is checked against the rules (rule 4 by exhausting every set of one deployment's
 upgrades), against itself with its input shuffled, and, on states that change one thing at a
@@ -321,3 +322,130 @@ def test_a_cohort_bundle_is_bought_once_for_everyone_even_when_singles_could_use
     assert moved == {(f"c{n}", name, version) for n in range(6)
                      for name, version in (("lib", V(3)), ("api", V(2)), ("worker", V(2)))}
     assert slots_of(plan) <= 4
+
+
+def test_a_tie_between_deployments_goes_by_their_ids_not_by_the_order_of_the_input():
+    """Found by fuzzing: d1 and d2 could each take the same set of upgrades with the slots left,
+    and which one did depended on the order the deployments were listed in."""
+    pa, pb, pc, ha, hb = ("plain", "a"), ("plain", "b"), ("plain", "c"), ("heron", "a"), \
+        ("heron", "b")
+
+    def need(package, low=None, high=None):
+        return Requirement(package, Range(None if low is None else V(low),
+                                          None if high is None else V(high)))
+
+    def span(*bounds):
+        return Range(*[None if b is None else V(b) for b in bounds])
+
+    releases = {pa: (V(2), V(10), V(11)), pc: (V(1), V(6), V(9)), pb: (V(7), V(10)),
+                hb: tuple(map(V, (1, 5, 7, 8, 9))), ha: tuple(map(V, (1, 2, 4, 9, 10, 11)))}
+    requirements = {
+        pa: {V(2): (need(pb), need(pc, None, 3)), V(10): (need(pc),), V(11): (need(pc, None, 6),)},
+        pc: {V(1): (need(pb, 3), need(pa)), V(6): (need(pb, None, 10),), V(9): (need(pb, 0),)},
+        pb: {V(7): (need(pa, 5),)},
+        hb: {V(1): (need(ha, 4, 8),), V(7): (need(ha, None, 10),)},
+        ha: {V(2): (need(hb, None, 10),), V(4): (need(hb, 6),)}}
+    advisories = {a.advisory_id: a for a in (
+        Advisory("A0", pa, (span(0, 7),), 0, 66, 12, None),
+        Advisory("A1", pb, (span(1, 3), span(10, 11)), 50, 100, 12, 12),
+        Advisory("A2", pa, (span(None, 4),), 97, 15, 12, None),
+        Advisory("A3", ha, (span(0, 7),), 78, 54, 12, None),
+        Advisory("A4", pc, (span(3, 12),), 26, 1, 12, 12),
+        Advisory("A5", pb, (span(6, 12), span(3, 8)), 54, 65, 12, None),
+        Advisory("A6", hb, (span(1, 5),), 57, 69, 12, None))}
+    running = {"d0": (4, {pa: 5, pb: 5, hb: 2, pc: 5}),
+               "d1": (5, {pa: 1, hb: 2, pc: 5, pb: 1, ha: 0}),
+               "d2": (5, {pc: 0, pa: 0, hb: 3, ha: 10, pb: 2}),
+               "d3": (2, {hb: 2, pa: 4, pb: 2})}
+    held = {"d0": (("A0", 192), ("A4", 192), ("A5", 102), ("A6", 102)),
+            "d1": (("A0", 192), ("A1", 102), ("A2", 19), ("A3", 42), ("A4", 192), ("A6", 102)),
+            "d2": (("A0", 192), ("A1", 102), ("A2", 19), ("A6", 102)),
+            "d3": (("A0", 192), ("A1", 102), ("A6", 102))}
+    plans = []
+    for order in itertools.permutations(running):
+        deployments = {d: Deployment(d, running[d][0], frozenset(range(7)) if d != "d3"
+                                     else frozenset((0, 2, 4, 6)),
+                                     MappingProxyType({p: V(v) for p, v in running[d][1].items()}))
+                       for d in order}
+        exposures = {d: tuple(Exposure(d, a, 12, by) for a, by in held[d]) for d in order}
+        inp = PlanInput(12, 3, MappingProxyType(deployments), MappingProxyType(releases),
+                        MappingProxyType(advisories), MappingProxyType(exposures), frozenset(),
+                        MappingProxyType(requirements))
+        got = planner.plan(inp)
+        check(inp, got)
+        plans.append(got)
+    assert all(got == plans[0] for got in plans), "the plan depends on the order of the input"
+
+
+def dense_fleet(deployments=300, groups=33, releases=30, day=20, slots=1000):
+    """The verifier's heron trios at spec §2's volume: a library and two clients of it, each
+    release of a client requiring the library inside one band of five versions, so nearly every
+    exposure needs a set of upgrades; 600 advisories, every deployment running 10 trios."""
+    rng = random.Random(3)
+    names = [[("heron", f"c{g:02}p{m}") for m in range(3)] for g in range(groups)]
+    packages = [p for trio in names for p in trio]
+    available = {p: tuple(V(i) for i in range(releases)) for p in packages}
+    requirements = {}
+    for trio in names:
+        for member, package in enumerate(trio):
+            requirements[package] = {
+                V(i): () if member == 0 else
+                (Requirement(trio[0], Range(V(i // 5 * 5), V(i // 5 * 5 + 5))),)
+                for i in range(releases)}
+    running = {}
+    for number in range(deployments):
+        band = rng.randrange(0, 3)
+        running[f"d{number:03}"] = (1 + number % 5, {
+            p: V(band + rng.randrange(5)) for trio in rng.sample(names, 10) for p in trio})
+    advisories = {}
+    for published in range(6):
+        for i in range(published * 100, published * 100 + 100):
+            package = packages[(i * 7) % len(packages)]
+            advisories[f"ADV-{i:03}"] = Advisory(
+                f"ADV-{i:03}", package, (Range(None, V(5 + rng.randrange(24))),),
+                rng.randrange(101), rng.randrange(1001), published, None)
+    held = {}
+    for d, (_, runs) in running.items():
+        found = tuple(Exposure(d, a.advisory_id, a.published_day, fix_by(a.published_day,
+                                                                         a.severity))
+                      for a in advisories.values() if a.package in runs
+                      and a.affects(runs[a.package]))
+        if found:
+            held[d] = found
+    deployed = {d: Deployment(d, crit, frozenset(range(7)), MappingProxyType(runs))
+                for d, (crit, runs) in running.items()}
+    return PlanInput(day, slots, MappingProxyType(deployed), MappingProxyType(available),
+                     MappingProxyType(advisories), MappingProxyType(held), frozenset(),
+                     MappingProxyType(requirements))
+
+
+def test_a_dense_fleet_at_full_volume_is_closed_to_the_end():
+    """Rule 4 where the search is hardest: with 1,000 slots, most of them left, every exposure
+    that some rule-3 set of its deployment's upgrades closes is closed. The planner's search has
+    a budget for the whole plan; running out of it left most of such a fleet open."""
+    inp = dense_fleet()
+    stopped = planner.STATS["short"]
+    memo = planner.Memo()
+    got = planner.plan(inp, memo)
+    assert planner.STATS["short"] == stopped, "the search budget ran out"
+    moves = {}
+    for u in got:
+        moves.setdefault(u.deployment_id, {})[u.package] = u.version
+    for d, moved in moves.items():
+        assert broken(inp.deployments[d].packages, moved, inp.requirements) is None, d
+    left = inp.slots - slots_of(got)
+    assert left > 5, f"{left} slots left of {inp.slots}"
+    rules = memo.rules
+    for d, held in inp.exposures.items():
+        running = inp.deployments[d].packages
+        for package in {inp.advisories[e.advisory_id].package for e in held}:
+            if package in moves.get(d, {}):
+                continue
+            index = rules.info(package).index
+            closers = sum(1 << index[v] for v in inp.releases[package] if v > running[package]
+                          and any(not inp.advisories[e.advisory_id].affects(v) for e in held
+                                  if inp.advisories[e.advisory_id].package == package))
+            assert rules.closing(running, moves.get(d, {}), package, closers, {}, left,
+                                 [10 ** 9]) is None, f"{d} could close an exposure of {package}"
+    tomorrow = replace(inp, day=inp.day + 1)
+    assert planner.plan(tomorrow, memo) == planner.plan(tomorrow), "a warm memo plans differently"

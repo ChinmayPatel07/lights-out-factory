@@ -18,7 +18,10 @@ Inputs:
 
 Planner columns, as median / slowest ms: cold (no memo: the first plan after a restart or
 import); then with the memo of the plans before: the same day again, each of the 50 days after,
-and each of 30 plans made after one more advisory has been flagged as exploited.
+and each of 30 plans made after one more advisory has been flagged as exploited. The last column
+is the verifier's "fifty days at once, tight and ample slots" after a restart: plans for 50 days
+in a row with 1, 3, 8, 40 and 1000 slots in turn, as the sum and the slowest, ms (the service
+answers them one after the other, so the sum is what the last of 50 requests waits).
 """
 
 import importlib
@@ -190,22 +193,30 @@ def measure(inp, policy=True):
         later = replace(inp, day=day, advisories=dict(advisories))
         after.append(timed(planner.plan, later, memo)[0])
     rows.append(after)
-    return upgrades, [(sorted(row)[len(row) // 2], max(row)) for row in rows]
+    # Fifty days at once after a restart, slots tight and ample in turn (the verifier's load test):
+    # all are served one after the other, so what matters is the total.
+    fresh = planner.Memo()
+    tight = [timed(planner.plan, replace(inp, day=inp.day + 100 + k,
+                                         slots=(1, 3, 8, 40, 1000)[k % 5]), fresh)[0]
+             for k in range(50)]
+    medians = [(sorted(row)[len(row) // 2], max(row)) for row in rows]
+    return upgrades, medians, (sum(tight), max(tight))
 
 
 def main():
-    heads = ("starting policy", "cold", "same day", "new day", "after a flag")
-    print(f"{'input':<8}{'open':>8}{'upgrades':>10}" + "".join(f"{h:>17}" for h in heads))
+    heads = ("starting policy", "cold", "same day", "new day", "after a flag", "50 tight (sum/max)")
+    print(f"{'input':<8}{'open':>8}{'upgrades':>10}" + "".join(f"{h:>19}" for h in heads))
     wanted = sys.argv[1:] or ["quarter", "full", "alike", "worst", *BUNDLE_SHAPES]
     for name in wanted:
         if name in BUNDLE_SHAPES:
             inp = bundles(*BUNDLE_SHAPES[name])
         else:
             inp = busiest_day() if name == "quarter" else synthetic(name)
-        upgrades, rows = measure(inp, policy=name not in BUNDLE_SHAPES)
+        upgrades, rows, tight = measure(inp, policy=name not in BUNDLE_SHAPES)
         cells = [f"{median:.1f} / {worst:.1f}" for median, worst in rows]
+        cells.append(f"{tight[0]:.0f} / {tight[1]:.0f}")
         print(f"{name:<8}{open_exposures(inp):>8,}{upgrades:>10,}"
-              + "".join(f"{c:>17}" for c in cells))
+              + "".join(f"{c:>19}" for c in cells))
     print("(ms: median / slowest)")
 
 

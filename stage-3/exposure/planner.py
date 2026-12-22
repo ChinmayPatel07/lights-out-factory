@@ -34,7 +34,11 @@ picks are made again with what is left.
 
 Rule 4 is met exactly: while slots are free, every pair that some set of upgrades of its
 deployment (which rule 3 lets join the plan) would close gets such a set, found by
-`requires.Rules.closing` within a budget of search nodes (`_fill`).
+`requires.Rules.closing` (`_fill`). The search has a budget of nodes (NODES) for the whole plan;
+a set found before is kept with the nodes it took, so a plan made from a warm Memo spends what a
+cold one does. The budget is not meant to run out (the verifier's densest shapes, 300
+deployments of 30 packages in bundles, spend up to 11,000 of the 30,000); if it does, the fill
+stops, rule 4 is no longer guaranteed, and `STATS["short"]` counts it.
 
 docs/OPTIMIZATION.md records what each rule is worth.
 
@@ -50,7 +54,7 @@ import gc
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from heapq import heapify, heappop, heappush, heapreplace, merge
-from operator import mul
+from operator import itemgetter, mul
 
 from .model import (Advisory, Deployment, Exposure, Package, PlanInput, Upgrade, shares_slots)
 from .requires import Rules, span
@@ -69,7 +73,7 @@ BLOCKED = 8         # a deployment's pairs that only a set can close, looked at 
 LOOKS = 48          # plain pairs whose sets one plan looks for, beyond the picks
 MEMBERS = 400       # deployments' sets of one shared package it looks for
 SET_NODES = 6000    # search nodes they may spend
-MOVES = 4           # most upgrades in a set looked at
+MOVES = 5           # most upgrades in a set looked at
 
 Exposed = tuple[tuple[str, int], ...]       # a pair's open (advisory id, fix-by day), sorted
 
@@ -343,7 +347,8 @@ class Fleet:
         # what the search found when no slot limit and no release taken applied.
         self.sets: dict[tuple, tuple[dict | None, int]] = {}
         self.sets_stamp = -1        # the rules' stamp the sets were found under
-        self.comps: dict[Package, frozenset[Package]] = {}  # package -> those tied to it here
+        # package -> those tied to it here, as a set and in order
+        self.comps: dict[Package, tuple[frozenset[Package], tuple[Package, ...]]] = {}
         self.rows: tuple | None = None      # (ranking, rows of the fill)
         self.blocked: list[tuple[Package, Pair]] = []   # pairs only a set can close best
 
@@ -360,6 +365,20 @@ class Fleet:
             rows.sort(key=lambda row: row[0])
             found = self.rows = (self.ranking, rows)
         return found[1]
+
+    def tie(self, rules: Rules, package: Package
+            ) -> tuple[frozenset[Package], tuple[Package, ...]]:
+        """The packages of the deployment tied to `package`, through any release's requirements:
+        as a set, and in order."""
+        if self.sets_stamp != rules.stamp or len(self.sets) > 256:
+            self.sets.clear()
+            self.comps.clear()
+            self.sets_stamp = rules.stamp
+        found = self.comps.get(package)
+        if found is None:
+            members = rules.component(self.deployment.packages, package)
+            found = self.comps[package] = members, tuple(sorted(members))
+        return found
 
     def made_from(self, deployment: Deployment, exposures: Sequence[Exposure]) -> bool:
         if deployment is not self.deployment:
@@ -768,7 +787,8 @@ def _sets(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], catalogs: dict[P
     heap: list = []
     order = 0
     groups: dict[tuple[Package, int], list] = {}
-    for deployment_id, fleet in fleets.items():
+    for deployment_id in sorted(fleets):        # ties go by who comes first, not by input order
+        fleet = fleets[deployment_id]
         weight = fleet.criticality * fleet.factor[weekday]
         for package, pair in fleet.blocked:
             mark, unit = pair.blocked
@@ -1059,47 +1079,57 @@ def _bring_along(inp: PlanInput, memo: Memo, draft: Draft) -> None:
 
 def _fill(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) -> None:
     """Rule 4: a slot may stay free only if no closing set of upgrades is left out. Each pair a
-    set would close gets the one that closes the most weight; sets that take slots first, in the
-    order of their worth (the greedy took all that gained, so the least harmful go first), and
-    those that take none only if slots are still free after that."""
+    set would close gets the one that closes the most weight, the pairs with the most to gain
+    first (the greedy took all that gained, so the sets are the least harmful ones). A pair that
+    has none is looked at again only when something moved that its set could depend on: another
+    package of its deployment tied to it, or, if it was left for what it would take, a release
+    bought."""
     waiting = []
     for deployment_id, fleet in fleets.items():
         moved = draft.moves.get(deployment_id)
         rows = fleet.fill_rows(deployment_id)
         waiting += [row for row in rows if row[0][2] not in moved] if moved else rows
-    waiting.sort()
+    waiting.sort(key=itemgetter(0))
     nodes = [NODES]
-    failed: dict[tuple[str, Package], tuple] = {}
-    for free in (False, True):
-        progress = True
-        while progress and draft.used < inp.slots:
-            progress = False
-            for (_, deployment_id, package), pair in waiting:
-                if draft.used >= inp.slots:
-                    break
-                moved = draft.moves.get(deployment_id)
-                if moved and package in moved:
+    rules = memo.rules
+    failed: dict[tuple[str, Package], tuple] = {}   # (moves of the deployment, of the tied, shared)
+    while waiting and draft.used < inp.slots:
+        later, progress = [], False
+        for row in waiting:
+            if draft.used >= inp.slots:
+                break
+            (_, deployment_id, package), pair = row
+            moved = draft.moves.get(deployment_id)
+            if moved and package in moved:
+                continue
+            key = deployment_id, package
+            tried = failed.get(key)
+            count = len(moved) if moved else 0
+            if tried is not None and (tried[2] < 0 or tried[2] == draft.shared):
+                if tried[0] == count:
+                    later.append(row)
                     continue
-                key = deployment_id, package
-                tried = failed.get(key)
-                if tried is not None and tried[0] == (len(moved) if moved else 0) and (
-                        tried[1] == free) and (tried[2] < 0 or tried[2] == draft.shared):
+                tied = len(moved.keys() & fleets[deployment_id].tie(rules, package)[0])
+                if tried[1] == tied:       # what moved is not tied to this pair
+                    failed[key] = count, tied, tried[2]
+                    later.append(row)
                     continue
-                found, costly = _close(inp, memo, draft, fleets[deployment_id], deployment_id,
-                                       package, pair, nodes)
-                stamp = (len(moved) if moved else 0, free, draft.shared if costly else -1)
-                if found is None:
-                    failed[key] = stamp
-                    if nodes[0] < 0:
-                        STATS["short"] += 1
-                        return
-                    continue
-                if not free and not any(draft.price(q, v) for q, v in found.items()):
-                    failed[key] = stamp     # takes no slot: left for when slots are still free
-                    continue
-                for q in sorted(found):
-                    draft.add(deployment_id, q, found[q])
-                progress = True
+            fleet = fleets[deployment_id]
+            found, costly = _close(inp, memo, draft, fleet, deployment_id, package, pair, nodes)
+            if found is None:
+                tied = len(moved.keys() & fleet.tie(rules, package)[0]) if moved else 0
+                failed[key] = count, tied, draft.shared if costly else -1
+                if nodes[0] < 0:
+                    STATS["short"] += 1
+                    return
+                later.append(row)
+                continue
+            for q in sorted(found):
+                draft.add(deployment_id, q, found[q])
+            progress = True
+        if not progress:
+            return
+        waiting = later
 
 
 def _close(inp: PlanInput, memo: Memo, draft: Draft, fleet: Fleet, deployment_id: str,
@@ -1152,16 +1182,8 @@ def _solve(memo: Memo, fleet: Fleet, running: Mapping, moved: Mapping | None, pa
     used again by any plan that finds the deployment as it is. A search that ran out of nodes is
     not kept; a kept one takes the nodes it took the first time."""
     rules = memo.rules
-    if fleet.sets_stamp != rules.stamp or len(fleet.sets) > 256:
-        fleet.sets.clear()
-        fleet.comps.clear()
-        fleet.sets_stamp = rules.stamp
-    tied = ()
-    if moved:
-        near = fleet.comps.get(package)
-        if near is None:
-            near = fleet.comps[package] = rules.component(running, package)
-        tied = tuple(sorted((q, v) for q, v in moved.items() if q in near))
+    order = fleet.tie(rules, package)[1]       # (also drops what an older set of rules found)
+    tied = tuple([(q, moved[q]) for q in order if q in moved]) if moved else ()
     key = package, mask, tied
     found = fleet.sets.get(key)
     if found is None:
