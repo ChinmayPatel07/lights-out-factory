@@ -93,7 +93,8 @@ def test_grammar_examples(api, ecosystem):
         assert r.status in (201, 409), (text, r)
         if r.status == 201:
             assert r.body["release"] == {"ecosystem": ecosystem, "package": "g",
-                                         "version": text, "day": 0}
+                                         "version": text, "day": 0,
+                                         "requires": []}
     for text in INVALID[ecosystem] + [None, 1, 1.0, "", ["1.0.0"]]:
         r = release(api, ecosystem, text)
         assert (r.status, r.code) == (422, "validation_failed"), (ecosystem, text, r)

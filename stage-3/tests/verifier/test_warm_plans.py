@@ -30,7 +30,15 @@ def rand_op(rng, o):
     deployment = f"d{rng.randrange(10)}"
     if kind == "release":
         package = rng.choice(PACKAGES)
-        return kind, (package, version(package, rng.randrange(12)), day)
+        peers = [key_of(q)[1] for q in PACKAGES
+                 if q != package and key_of(q)[0] == key_of(package)[0]]
+        requires = []
+        for name in rng.sample(peers, rng.randrange(len(peers) + 1)):
+            low, high = sorted(rng.sample(range(12), 2))
+            other = next(q for q in PACKAGES if key_of(q)[1] == name)
+            requires.append((name, version(other, low) if rng.random() < .6 else None,
+                             version(other, high) if rng.random() < .7 else None))
+        return kind, (package, version(package, rng.randrange(12)), day, requires)
     if kind == "yank":
         known = [p for p in PACKAGES if o.releases.get(key_of(p))]
         package = rng.choice(known)
