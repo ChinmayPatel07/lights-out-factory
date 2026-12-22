@@ -317,6 +317,56 @@ def test_plans_that_need_bundles(image, size, ecosystems, rest_days):
         box.remove()
 
 
+@pytest.mark.parametrize("size,ecosystems", [(3, ["heron"]), (5, ["wren"])],
+                         ids=["heron-trios", "wren-knots"])
+def test_a_bundle_plan_at_volume_leaves_nothing_closable(image, size, ecosystems):
+    """Rule 4 at full volume: the planner may not stop short because it ran out of search.
+    The same state goes to my reference model; for a sample of the open exposures it tries
+    to add to the plan what would close them (a plan that used all its slots is not asked)."""
+    from v_oracle import Oracle
+    box = Container(image)
+    try:
+        api = box.api
+        rng = random.Random(3)
+        groups = clusters(size, ecosystems)
+        packages = [p for g in groups for p in g]
+        oracle = Oracle(FLEET)
+        oracle._remember = lambda: None   # the past is not read here; copying it per op is slow
+        api.reset(teams=TEAMS, deployments=FLEET)
+        for g, member, i in [(g, m, i) for g in range(len(groups)) for m in range(size)
+                             for i in range(30)]:
+            package = groups[g][member]
+            need = requires_of(groups[g], member, i, size)
+            assert oracle.release(package, version(package, i), 0, need)[0] == 201
+            assert api.release(package, version(package, i), 0, need).status == 201
+        for d, *_ in FLEET:
+            chosen = rng.sample(groups, 30 // size)
+            band = rng.randrange(0, 3)
+            have = {p: version(p, band + rng.randrange(BAND)) for g in chosen for p in g}
+            assert oracle.scan(d, have, 0)[0] == 200
+            assert api.scan(d, have).status == 200
+        for day in range(6):
+            for i in range(day * 100, day * 100 + 100):
+                p = packages[(i * 7) % len(packages)]
+                a = (f"ADV-{i:03}", p, [(None, version(p, 5 + rng.randrange(24)))],
+                     rng.randrange(101), rng.randrange(1001), day)
+                assert oracle.advisory(*a)[0] == 201
+                assert api.advisory(*a).status == 201
+        del oracle._remember
+        print("open exposures", api.summary()["open_exposures"], len(oracle.open))
+        every = dict(oracle.open)
+        for slots in (1000, 300):
+            reply = api.plan(7, slots)
+            assert reply.status == 201
+            upgrades = reply.body["plan"]["upgrades"]
+            sample = rng.sample(sorted(every), min(300, len(every)))
+            oracle.open = {k: every[k] for k in sample}
+            oracle.check_plan(7, slots, upgrades, "mend")
+            print(f"{slots} slots: {len(upgrades)} upgrades, rule 4 held on {len(sample)} exposures")
+    finally:
+        box.remove()
+
+
 @pytest.fixture(scope="module")
 def churned():
     """The full fleet through a quarter: scans every day, flags, changes, freezes, releases."""
