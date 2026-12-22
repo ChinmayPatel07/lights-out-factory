@@ -1,6 +1,6 @@
-"""How long one plan takes: exposure.planner against the stage-2 starting policy, on one core.
+"""How long one plan takes: exposure.planner against the starting policy, on one core.
 
-    nice python bench/timing.py
+    nice python bench/timing.py [shape ...]
 
 Inputs:
 
@@ -10,7 +10,11 @@ Inputs:
 * alike: the same volume with ranges, running versions and fix-by days that hardly repeat, the
   shape of the verifier's hardest load test (about 48,000 open exposures);
 * worst: every advisory covers what every deployment runs (54,000 open, all opened on day 0, so
-  their fix-by days fall together) and no release is clear of all of them.
+  their fix-by days fall together) and no release is clear of all of them;
+* trios, heron-trios, knots, wren-knots: the verifier's stage-3 bundle shapes at full volume: 100
+  packages in clusters (a library and two clients of it, or five that all require one another) in
+  one band of versions per release, 600 advisories, every deployment running 30 packages; nearly
+  every exposure needs a bundle. No starting policy column: its set search cannot finish.
 
 Planner columns, as median / slowest ms: cold (no memo: the first plan after a restart or
 import); then with the memo of the plans before: the same day again, each of the 50 days after,
@@ -28,7 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sim  # noqa: E402  (first: puts the service package on the path)
 import baseline  # noqa: E402
 from exposure import planner  # noqa: E402
-from exposure.model import Advisory, Deployment, Exposure, PlanInput, Range  # noqa: E402
+from exposure.model import (Advisory, Deployment, Exposure, PlanInput, Range,  # noqa: E402
+                            Requirement)
 from exposure.versions import key  # noqa: E402
 
 DEPLOYMENTS, PACKAGES, PER_DEPLOYMENT, RELEASES, ADVISORIES = 300, 100, 30, 30, 600
@@ -100,16 +105,75 @@ def synthetic(shape):
     return PlanInput(10, SLOTS, deployments, releases, advisories, exposures, frozenset())
 
 
+BAND = 5
+
+
+def bundles(size, ecosystems):
+    """The verifier's `build_bundles` state at day 6: clusters of `size` packages that require
+    one another within one band of versions, 600 advisories, 300 deployments of 30 packages."""
+    rng = random.Random(3)
+    names = [f"c{i:02}p{j}" for i in range(100 // size) for j in range(size)]
+    groups = [[(ecosystems[i % len(ecosystems)], n) for n in names[i * size:(i + 1) * size]]
+              for i in range(100 // size)]
+    packages = [p for g in groups for p in g]
+    version = lambda p, i: key(p[0], TEXT[p[0]].format(i))
+    releases, requirements = {}, {}
+    for cluster in groups:
+        for member, package in enumerate(cluster):
+            if size == 3:
+                needed = [] if member == 0 else [cluster[0]]
+            else:
+                needed = [p for k, p in enumerate(cluster) if k != member]
+            releases[package] = tuple(version(package, i) for i in range(30))
+            requirements[package] = {
+                version(package, i): tuple(
+                    Requirement(p, Range(version(p, i // BAND * BAND),
+                                         version(p, i // BAND * BAND + BAND))) for p in needed)
+                for i in range(30)}
+    advisories, by_package = {}, {}
+    for number in range(600):
+        package = packages[(number * 7) % len(packages)]
+        fixed = version(package, 5 + rng.randrange(24))
+        advisory_id = f"ADV-{number:03}"
+        advisories[advisory_id] = Advisory(advisory_id, package, (Range(None, fixed),),
+                                           rng.randrange(101), rng.randrange(1001),
+                                           number // 100, None)
+        by_package.setdefault(package, []).append(advisories[advisory_id])
+    deployments, exposures = {}, {}
+    for number in range(DEPLOYMENTS):
+        deployment_id = f"d{number:03}"
+        running, held = {}, []
+        band = rng.randrange(0, 3)
+        for cluster in rng.sample(groups, 30 // size):
+            for package in cluster:
+                running[package] = version(package, band + rng.randrange(BAND))
+        for package, there in running.items():
+            for a in by_package.get(package, ()):
+                if a.affects(there):
+                    held.append(Exposure(deployment_id, a.advisory_id, a.published_day,
+                                         sim.world_1.fix_by(a.published_day, a.severity)))
+        deployments[deployment_id] = Deployment(deployment_id, 1 + number % 5, frozenset(range(7)),
+                                                running)
+        if held:
+            exposures[deployment_id] = tuple(sorted(held, key=lambda e: e.advisory_id))
+    return PlanInput(6, SLOTS, deployments, releases, advisories, exposures, frozenset(),
+                     {p: requirements[p] for p in packages})
+
+
+BUNDLE_SHAPES = {"trios": (3, ECOSYSTEMS), "heron-trios": (3, ("heron",)),
+                 "knots": (5, ECOSYSTEMS), "wren-knots": (5, ("wren",))}
+
+
 def timed(plan, *args):
     started = time.perf_counter()
     out = plan(*args)
     return (time.perf_counter() - started) * 1000, out
 
 
-def measure(inp):
+def measure(inp, policy=True):
     """(upgrades in the first plan, then ms as (median, slowest): starting policy, cold, same day,
     new day, after an exploit flag)."""
-    rows = [[timed(baseline.plan, inp)[0] for _ in range(5)],
+    rows = [[timed(baseline.plan, inp)[0] for _ in range(5)] if policy else [float("nan")],
             [timed(planner.plan, inp)[0] for _ in range(5)]]
     memo = planner.Memo()
     upgrades = len(planner.plan(inp, memo))
@@ -129,9 +193,13 @@ def measure(inp):
 def main():
     heads = ("starting policy", "cold", "same day", "new day", "after a flag")
     print(f"{'input':<8}{'open':>8}{'upgrades':>10}" + "".join(f"{h:>17}" for h in heads))
-    for name in ("quarter", "full", "alike", "worst"):
-        inp = busiest_day() if name == "quarter" else synthetic(name)
-        upgrades, rows = measure(inp)
+    wanted = sys.argv[1:] or ["quarter", "full", "alike", "worst", *BUNDLE_SHAPES]
+    for name in wanted:
+        if name in BUNDLE_SHAPES:
+            inp = bundles(*BUNDLE_SHAPES[name])
+        else:
+            inp = busiest_day() if name == "quarter" else synthetic(name)
+        upgrades, rows = measure(inp, policy=name not in BUNDLE_SHAPES)
         cells = [f"{median:.1f} / {worst:.1f}" for median, worst in rows]
         print(f"{name:<8}{open_exposures(inp):>8,}{upgrades:>10,}"
               + "".join(f"{c:>17}" for c in cells))

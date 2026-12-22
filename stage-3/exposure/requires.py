@@ -160,6 +160,17 @@ class Rules:
                 self.info(package).forward | self.backward.get(package, set())))
         return found
 
+    def component(self, running: Mapping, package: Package) -> frozenset[Package]:
+        """The packages of `running` tied to `package`, through any release's requirements."""
+        seen = {package}
+        order = [package]
+        for one in order:
+            for q in self.near(one):
+                if q in running and q not in seen:
+                    seen.add(q)
+                    order.append(q)
+        return frozenset(seen)
+
     # ---- tables ----------------------------------------------------------------------------
 
     def edge(self, user: Package, used: Package) -> Edge | None:
