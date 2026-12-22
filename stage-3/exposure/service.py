@@ -4,6 +4,7 @@ One lock serialises every request, so each sees and leaves a consistent state, a
 the journal on disk before anyone can observe it.
 """
 
+import gc
 import json
 import threading
 import traceback
@@ -57,6 +58,14 @@ def replay(lines: list[str]) -> State | None:
     """
     if not lines:
         return None
+    gc.disable()  # replay only adds objects; cycle collection would rescan them over and over
+    try:
+        return _replay(lines)
+    finally:
+        gc.enable()
+
+
+def _replay(lines: list[str]) -> State:
     state = State(parse_reset(json.loads(lines[0])["reset"]))
     for line in lines[1:]:
         record = json.loads(line)

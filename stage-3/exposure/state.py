@@ -6,6 +6,7 @@ restores the service after a restart and how an export is imported.
 """
 
 import bisect
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
@@ -24,7 +25,10 @@ FIX_DAYS = ((90, 7), (70, 30), (40, 90), (0, 180))  # severity floor, days to fi
 
 
 def fix_by(opened_day: int, severity: int) -> int:
-    return opened_day + next(days for floor, days in FIX_DAYS if severity >= floor)
+    for floor, days in FIX_DAYS:
+        if severity >= floor:
+            return opened_day + days
+    raise ValueError(f"severity {severity} is below every floor")
 
 
 def team_caller(team_id: str) -> str:
@@ -134,6 +138,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.plan_memo = Memo()
         self._via: dict[str, dict[Package, tuple[str, ...]]] = {}  # deployment -> package -> via
         self._open_counts: dict[tuple[str, str | None], int] = {}  # (deployment, ecosystem|None)
+        # What the event being applied changed, recorded in the history once it is applied.
+        self._touched_exposures: set[tuple[str, str]] = set()
+        self._touched_counts: set[tuple[str, str | None]] = set()
         self.history = History()
         self.history_floor = 0  # the lowest `as_of`: an imported old document's highest day
         self._day = 0  # the day of the event being applied
@@ -158,6 +165,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._day = event["day"]
         getattr(self, "_apply_" + event["t"])(event)
         self.highest_day = max(self.highest_day, event["day"])
+        self._record_touched()
 
     def _apply_release(self, event: dict) -> None:
         package = event_package(event)
@@ -171,8 +179,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         if requires:  # deployments running this version may gain requirement edges
             for deployment_id in self.running.get(package, ()):
                 if self.deployments[deployment_id].packages[package][1] == version:
-                    self._refresh_via(deployment_id)
-                    self._record_open_exposures(deployment_id)
+                    self._touch_open_exposures(deployment_id, self._refresh_via(deployment_id))
 
     def _apply_yank(self, event: dict) -> None:
         package = event_package(event)
@@ -240,11 +247,26 @@ class State:  # pylint: disable=too-many-instance-attributes
             self.running[package].discard(deployment_id)
         for package in record.packages.keys() - before.keys():
             self.running.setdefault(package, set()).add(deployment_id)
-        self._refresh_via(deployment_id)
-        for package in before.keys() | record.packages.keys():
+        via_changed = self._refresh_via(deployment_id)
+        after = record.packages
+        changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+        open_ids = self._open_by_deployment.setdefault(deployment_id, set())
+        for advisory_id in list(open_ids):  # close what a changed package no longer holds
+            advisory = self.advisories[advisory_id]
+            if advisory.package in changed:
+                running = after.get(advisory.package)
+                if running is None or not advisory.affects(running[1]):
+                    self._close(deployment_id, advisory)
+                    self._touched_exposures.add((deployment_id, advisory_id))
+        for package in changed & after.keys():  # open what a changed package now holds
+            version = after[package][1]
             for advisory_id in self.advisories_by_package.get(package, ()):
-                self._reconsider(deployment_id, self.advisories[advisory_id], event["day"])
-        self._record_open_exposures(deployment_id)  # versions and via may have changed
+                if advisory_id not in open_ids:
+                    advisory = self.advisories[advisory_id]
+                    if advisory.affects(version):
+                        self._open(deployment_id, advisory, event["day"])
+        self._touch_open_exposures(deployment_id, changed | via_changed)
+        self._exposures_changed(deployment_id, {package[0] for package in changed})
         self._refresh_plan_deployment(deployment_id)
         self._record_deployment(deployment_id)
 
@@ -281,42 +303,66 @@ class State:  # pylint: disable=too-many-instance-attributes
         running = self.deployments[deployment_id].packages.get(advisory.package)
         holds = running is not None and advisory.affects(running[1])
         if holds and key not in self.exposures:
-            exposure = Exposure(deployment_id, advisory.advisory_id, day,
-                                fix_by(day, advisory.severity))
-            self.exposures[key] = exposure
-            self._open_by_deployment.setdefault(deployment_id, set()).add(advisory.advisory_id)
-            self._open_by_advisory.setdefault(advisory.advisory_id, set()).add(deployment_id)
-            self._count([exposure], 1)
-            self.history.note_exposure(deployment_id, advisory.advisory_id, advisory.package[0])
-            self._record_exposure(key)
-            self._record_open_count(deployment_id, advisory.package[0], 1)
+            self._open(deployment_id, advisory, day)
         elif not holds and key in self.exposures:
-            self._count([self.exposures.pop(key)], -1)
-            self._open_by_deployment[deployment_id].discard(advisory.advisory_id)
-            self._open_by_advisory[advisory.advisory_id].discard(deployment_id)
-            self.history.record(key, self._day, None)
-            self._record_open_count(deployment_id, advisory.package[0], -1)
+            self._close(deployment_id, advisory)
         else:
             return
-        for ecosystem in (None, advisory.package[0]):
+        self._touched_exposures.add(key)
+        self._exposures_changed(deployment_id, (advisory.package[0],))
+
+    def _open(self, deployment_id: str, advisory: Advisory, day: int) -> None:
+        key = (deployment_id, advisory.advisory_id)
+        exposure = Exposure(deployment_id, advisory.advisory_id, day,
+                            fix_by(day, advisory.severity))
+        self.exposures[key] = exposure
+        self._open_by_deployment.setdefault(deployment_id, set()).add(advisory.advisory_id)
+        self._open_by_advisory.setdefault(advisory.advisory_id, set()).add(deployment_id)
+        self._count_one(exposure, 1)
+        self.history.note_exposure(deployment_id, advisory.advisory_id, advisory.package[0])
+        self._add_open_count(deployment_id, advisory.package[0], 1)
+
+    def _close(self, deployment_id: str, advisory: Advisory) -> None:
+        self._count_one(self.exposures.pop((deployment_id, advisory.advisory_id)), -1)
+        self._open_by_deployment[deployment_id].discard(advisory.advisory_id)
+        self._open_by_advisory[advisory.advisory_id].discard(deployment_id)
+        self._add_open_count(deployment_id, advisory.package[0], -1)
+
+    def _add_open_count(self, deployment_id: str, ecosystem: str, change: int) -> None:
+        counts = self._open_counts
+        counts[(deployment_id, None)] = counts.get((deployment_id, None), 0) + change
+        counts[(deployment_id, ecosystem)] = counts.get((deployment_id, ecosystem), 0) + change
+
+    def _exposures_changed(self, deployment_id: str, ecosystems: Iterable[str]) -> None:
+        """After exposures of these ecosystems opened or closed on a deployment: drop what was
+        worked out from them and record their counts once the event is applied."""
+        for ecosystem in (None, *ecosystems):
             self._sorted_by_deployment.pop((deployment_id, ecosystem), None)
+            if (deployment_id, ecosystem) in self._open_counts:
+                self._touched_counts.add((deployment_id, ecosystem))
         self._stale_plan_exposures.add(deployment_id)
 
     def _count(self, exposures: list[Exposure], sign: int) -> None:
         """Move exposures into (1) or out of (-1) the risk totals at their current weights."""
         for exposure in exposures:
-            advisory = self.advisories[exposure.advisory_id]
-            exploited = advisory.exploited_day is not None
-            base = (self.deployments[exposure.deployment_id].criticality * advisory.severity
-                    * (10 if exploited else 1))
-            self._risk.add(exposure.fix_by, base, exploited, sign)
+            self._count_one(exposure, sign)
+
+    def _count_one(self, exposure: Exposure, sign: int) -> None:
+        advisory = self.advisories[exposure.advisory_id]
+        exploited = advisory.exploited_day is not None
+        base = (self.deployments[exposure.deployment_id].criticality * advisory.severity
+                * (10 if exploited else 1))
+        self._risk.add(exposure.fix_by, base, exploited, sign)
 
     # ---- history and via -----------------------------------------------------------------
 
-    def _refresh_via(self, deployment_id: str) -> None:
+    def _refresh_via(self, deployment_id: str) -> set[Package]:
+        """Work out the deployment's via again; the packages whose via changed."""
         packages = self.deployments[deployment_id].packages
-        self._via[deployment_id] = via_of({p: running[1] for p, running in packages.items()},
-                                          self.requirements)
+        before = self._via.get(deployment_id, {})
+        after = via_of({p: running[1] for p, running in packages.items()}, self.requirements)
+        self._via[deployment_id] = after
+        return {package for package, via in after.items() if before.get(package) != via}
 
     def _exposure_state(self, key: tuple[str, str]) -> tuple:
         """What an open exposure shows that can change while it stays open, with its days."""
@@ -325,18 +371,22 @@ class State:  # pylint: disable=too-many-instance-attributes
         return (self.deployments[exposure.deployment_id].packages[package][0],
                 self._via[exposure.deployment_id][package], exposure.opened_day, exposure.fix_by)
 
-    def _record_exposure(self, key: tuple[str, str]) -> None:
-        self.history.record(key, self._day, self._exposure_state(key))
+    def _touch_open_exposures(self, deployment_id: str, packages: set[Package]) -> None:
+        """Mark for the history the open exposures of these packages (version or via changed)."""
+        self._touched_exposures.update(
+            (deployment_id, advisory_id)
+            for advisory_id in self._open_by_deployment.get(deployment_id, ())
+            if self.advisories[advisory_id].package in packages)
 
-    def _record_open_exposures(self, deployment_id: str) -> None:
-        for advisory_id in self._open_by_deployment.get(deployment_id, ()):
-            self._record_exposure((deployment_id, advisory_id))
-
-    def _record_open_count(self, deployment_id: str, ecosystem: str, change: int) -> None:
-        for scope in ((deployment_id, None), (deployment_id, ecosystem)):
-            count = self._open_counts.get(scope, 0) + change
-            self._open_counts[scope] = count
-            self.history.record(("open",) + scope, self._day, count)
+    def _record_touched(self) -> None:
+        """Record in the history what the event just applied changed, once per item."""
+        record, day, exposures = self.history.record, self._day, self.exposures
+        for key in self._touched_exposures:
+            record(key, day, self._exposure_state(key) if key in exposures else None)
+        for scope in self._touched_counts:
+            self.history.record(("open",) + scope, self._day, self._open_counts[scope])
+        self._touched_exposures.clear()
+        self._touched_counts.clear()
 
     def _record_deployment(self, deployment_id: str) -> None:
         record = self.deployments[deployment_id]

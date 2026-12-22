@@ -2,8 +2,9 @@
 
 Accepted days never go down (§3), so every history is a list of (day, value) appended in day
 order; a value recorded again on the same day replaces that day's. The value at the end of day
-`d` is the last one recorded on a day at most `d`. Nothing here walks the fleet: each record is
-made where the state changes, and each read looks up one key per item it returns.
+`d` is the last one recorded on a day at most `d`. Nothing here walks the fleet: the state records
+what an event changed once the event is applied, and each read looks up one key per item it
+returns.
 """
 
 import bisect
@@ -23,9 +24,12 @@ class Timeline:
         self.values: list[Any] = []
 
     def record(self, day: int, value: Any) -> None:
+        """`value` holds from the end of `day` on; None is also what a new timeline holds."""
         if self.days and self.days[-1] == day:
             self.values[-1] = value
-        elif not self.values or self.values[-1] != value:
+            return
+        unchanged = self.values[-1] == value if self.values else value is None
+        if not unchanged:
             self.days.append(day)
             self.values.append(value)
 
@@ -42,14 +46,18 @@ class History:
 
     def __init__(self) -> None:
         self._timelines: dict[Hashable, Timeline] = {}
-        # (deployment_id, ecosystem or None) -> advisory ids ever exposed, sorted
-        self._ever: dict[tuple[str, str | None], list[str]] = {}
+        # deployment_id -> {advisory id: its package's ecosystem} ever exposed
+        self._ever: dict[str, dict[str, str]] = {}
+        # (deployment_id, ecosystem or None) -> those advisory ids, sorted when first read
+        self._ever_sorted: dict[tuple[str, str | None], list[str]] = {}
         self._ledger_days: list[int] = []
         self._ledgers: list[RiskLedger] = []
 
     def record(self, name: Hashable, day: int, value: Any) -> None:
         timeline = self._timelines.get(name)
         if timeline is None:
+            if value is None:
+                return  # a new timeline holds None already
             timeline = self._timelines[name] = Timeline()
         timeline.record(day, value)
 
@@ -65,14 +73,21 @@ class History:
 
     def note_exposure(self, deployment_id: str, advisory_id: str, ecosystem: str) -> None:
         """Remember that this deployment was once exposed to this advisory."""
-        for scope in ((deployment_id, None), (deployment_id, ecosystem)):
-            ever = self._ever.setdefault(scope, [])
-            index = bisect.bisect_left(ever, advisory_id)
-            if index == len(ever) or ever[index] != advisory_id:
-                ever.insert(index, advisory_id)
+        ever = self._ever.setdefault(deployment_id, {})
+        if advisory_id not in ever:
+            ever[advisory_id] = ecosystem
+            self._ever_sorted.pop((deployment_id, None), None)
+            self._ever_sorted.pop((deployment_id, ecosystem), None)
 
     def ever_exposed(self, deployment_id: str, ecosystem: str | None) -> list[str]:
-        return self._ever.get((deployment_id, ecosystem), [])
+        """The advisory ids this deployment was ever exposed to, sorted."""
+        scope = (deployment_id, ecosystem)
+        ever = self._ever_sorted.get(scope)
+        if ever is None:
+            ever = self._ever_sorted[scope] = sorted(
+                advisory_id for advisory_id, eco in self._ever.get(deployment_id, {}).items()
+                if ecosystem is None or eco == ecosystem)
+        return ever
 
     # ---- risk totals ----------------------------------------------------------------------
 

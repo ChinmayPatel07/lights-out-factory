@@ -42,7 +42,11 @@ class Advisory:
     exploited_day: int | None
 
     def affects(self, version: VersionKey) -> bool:
-        return any(r.contains(version) for r in self.ranges)
+        for r in self.ranges:  # Range.contains, inlined: replay asks this millions of times
+            if (r.introduced is None or version >= r.introduced) \
+                    and (r.fixed is None or version < r.fixed):
+                return True
+        return False
 
 
 @dataclass(frozen=True)
