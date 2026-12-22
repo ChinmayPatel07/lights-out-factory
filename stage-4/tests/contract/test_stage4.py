@@ -2,7 +2,7 @@
 import pytest
 
 from contract_api import (ADVISORY, FEED, OPS, SCANNER, T1, T2, accept, amend, exposures, get,
-                          invalid, ok, post, refused, release, scan, summary, withdraw)
+                          invalid, ok, post, refused, release, scan, reset, summary, withdraw)
 
 RANGE = {"introduced": "1.0.0", "fixed": "1.2.0"}
 WIDE = [{"introduced": "1.0.0", "fixed": "1.4.0"}]
@@ -330,3 +330,119 @@ def test_acceptance_is_for_one_deployment_and_advisory():
 def test_odd_bodies(path, body):
     ok(post("/advisories", FEED, ADVISORY), 201)
     invalid(post(path, OPS if path == "/acceptances" else FEED, raw=body))
+
+
+# ---- days read, with the severity, flags and late facts of that day --------------------------
+
+def test_weights_use_the_severity_of_the_day_read():
+    world(severity=75)                                       # fix_by 30, weight 3 * 75
+    ok(amend(day=5, severity=95), 200)                       # fix_by 7
+    ok(release("9.9.9", day=10), 201)
+    assert summary("?as_of=4")["risk"] == 3 * 75
+    assert summary("?as_of=5") == {"day": 5, "open_exposures": 1, "overdue": 0,
+                                   "exploited_open": 0, "risk": 3 * 95}
+    assert summary("?as_of=7")["overdue"] == 0 and summary("?as_of=8")["overdue"] == 1
+    assert summary("?as_of=8")["risk"] == 3 * 95 * 5
+    assert summary()["risk"] == 3 * 95 * 5
+    ok(amend(day=11, severity=10), 200)                      # fix_by 180: no longer overdue
+    assert summary() == {"day": 11, "open_exposures": 1, "overdue": 0, "exploited_open": 0,
+                         "risk": 3 * 10}
+    assert summary("?as_of=10")["risk"] == 3 * 95 * 5
+
+
+def test_criticality_of_the_day_read():
+    world(severity=75)
+    ok(post("/deployments/d1/changes", OPS, {"day": 4, "criticality": 5}), 200)
+    assert summary("?as_of=3")["risk"] == 3 * 75 and summary("?as_of=4")["risk"] == 5 * 75
+    ok(scan("d1", {"libz": "1.0.0"}, day=2), 200)             # late scan changes nothing here
+    assert summary("?as_of=3")["risk"] == 3 * 75 and summary()["risk"] == 5 * 75
+
+
+def test_a_flag_dated_back_is_inside_or_outside_the_cut():
+    world()
+    ok(release("5.0.0", day=10), 201)
+    ok(post("/advisories/A1/exploited", FEED, {"day": 12, "since": 3}), 200)
+    assert fleet("?as_of=2")["d1"]["exploited"] is False
+    assert fleet("?as_of=5&known=12")["d1"]["exploited"] is True
+    assert fleet("?as_of=5&known=11")["d1"]["exploited"] is False   # flag (day 12) not yet known
+    assert summary("?as_of=5&known=12")["risk"] == 3 * 75 * 10
+    assert summary("?as_of=5&known=5")["risk"] == 3 * 75          # known 5 cuts before day 10
+    assert summary("?as_of=10&known=10")["risk"] == 3 * 75        # flag (day 12) not yet known
+    assert summary("?as_of=10&known=12")["exploited_open"] == 1
+
+
+def test_two_scans_one_day_later_accepted_counts():
+    world()
+    ok(release("9.9.9", day=4), 201)
+    ok(scan("d2", {"libz": "1.0.0"}, day=4), 200)
+    ok(scan("d2", {"libz": "1.2.0"}, day=4), 200)
+    got = ok(get("/deployments/d2?as_of=4", OPS), 200).json()["deployment"]
+    assert got["packages"][0]["version"] == "1.2.0"
+    assert sorted(fleet("?as_of=4")) == ["d1"]
+
+
+def test_late_scan_behind_an_accepted_later_scan_keeps_every_read_consistent():
+    """The reads of one day must agree whichever way they are made."""
+    world()
+    ok(release("9.9.9", day=12), 201)
+    ok(scan("d1", {"libz": "1.2.0"}, day=9), 200)             # d1 fixed on day 9
+    ok(scan("d1", {"libz": "1.0.0"}, day=5), 200)             # late, behind it: exposed 5 to 9
+    ok(scan("d2", {"libz": "1.0.0"}, day=7), 200)             # d2 exposed from day 7
+    for day in range(0, 13):
+        listed = exposures(f"?as_of={day}")
+        assert summary(f"?as_of={day}")["open_exposures"] == len(listed), day
+        assert summary(f"?as_of={day}")["risk"] == sum(
+            e["accepted_until"] is None and
+            (3 if e["deployment_id"] == "d1" else 1) * 75 * (5 if day > e["fix_by"] else 1)
+            for e in listed), day
+    assert sorted(fleet("?as_of=8")) == ["d1", "d2"] and sorted(fleet("?as_of=9")) == ["d2"]
+    assert sorted(fleet("?as_of=4")) == ["d1"] and fleet("?as_of=4")["d1"]["opened_day"] == 0
+
+
+def test_random_late_scans_agree_with_a_hand_model():
+    """Scans dated 16..30 arrive in a shuffled order after day 30; every day's reads must match
+    a model that replays the scans by (day, arrival)."""
+    import random
+    for seed in range(25):
+        rng = random.Random(seed)
+        reset()
+        world(severity=95)                                   # fix_by = opened_day + 7
+        ok(release("9.9.9", day=30), 201)
+        arrivals = [(rng.randint(16, 30), rng.choice(("1.0.0", "1.2.0")), rng.choice(("d1", "d2")))
+                    for _ in range(rng.randint(2, 9))]
+        for day, version, deployment in arrivals:
+            ok(scan(deployment, {"libz": version}, day=day), 200)
+        for deployment, crit, start in (("d1", 3, "1.0.0"), ("d2", 1, "1.3.0")):
+            scans = sorted(((0, -1, start),) + tuple((d, i, v) for i, (d, v, dep)
+                           in enumerate(arrivals) if dep == deployment))
+            states = [(d, v == "1.0.0") for d, _, v in scans]
+            for day in range(0, 31):
+                known = [s for s in states if s[0] <= day]
+                exposed = known[-1][1]
+                listed = [e for e in exposures(f"?as_of={day}&deployment_id={deployment}")]
+                assert bool(listed) == exposed, (seed, deployment, day)
+                if exposed:
+                    index = len(known) - 1
+                    while index > 0 and known[index - 1][1]:
+                        index -= 1
+                    assert listed[0]["opened_day"] == known[index][0], (seed, deployment, day)
+        for day in range(0, 31):
+            listed = exposures(f"?as_of={day}")
+            want = sum({"d1": 3, "d2": 1}[e["deployment_id"]] * 95 * (5 if day > e["fix_by"] else 1)
+                       for e in listed)
+            got = summary(f"?as_of={day}")
+            assert (got["open_exposures"], got["risk"]) == (len(listed), want), (seed, day)
+
+
+def test_a_late_scan_behind_one_that_closes_the_exposure():
+    """d2 runs 1.3.0 (outside A1). A scan dated 25 reports 1.2.0, then a scan dated 21 reports
+    1.0.0: exposed from day 21 until the day-25 scan, so /summary must agree with /exposures."""
+    world(severity=95)
+    ok(release("9.9.9", day=30), 201)
+    ok(scan("d2", {"libz": "1.2.0"}, day=25), 200)
+    ok(scan("d2", {"libz": "1.0.0"}, day=21), 200)
+    for day in range(0, 31):
+        listed = [e for e in exposures(f"?as_of={day}") if e["deployment_id"] == "d2"]
+        assert bool(listed) == (21 <= day <= 24), day
+    for day in range(0, 31):
+        assert summary(f"?as_of={day}")["open_exposures"] == len(exposures(f"?as_of={day}")), day
