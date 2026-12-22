@@ -91,6 +91,9 @@ def _replay(lines: list[str]) -> State:
         if "floor" in record:  # where an imported earlier stage's quarter ended (D-19)
             state.history_floor = record["floor"]
             continue
+        if "late_floor" in record:  # no late scan or `known` before it (D-27)
+            state.late_floor = record["late_floor"]
+            continue
         caller, key, path, body, status, response = record["i"]
         if record["e"] is not None:
             state.apply(record["e"])
@@ -183,6 +186,8 @@ class Service:
                 params: dict) -> Response:
         raw = parse_json(request.body)
         body = route.parse(raw)
+        if route.refine is not None:
+            body = route.refine(self._state, params, body)
         key = request.headers.get("idempotency-key")
         if key is None or not 1 <= len(key) <= 200:
             raise invalid("an Idempotency-Key header of 1 to 200 characters is required")
@@ -196,9 +201,9 @@ class Service:
             return Response(stored.status, stored.response.encode("utf-8"))
         event = refusal = None
         try:
-            if body["day"] < state.highest_day:
-                raise conflict("stale_time", f"day {body['day']} is before day "
-                                             f"{state.highest_day}")
+            earliest = state.earliest_day(route.late)
+            if body["day"] < earliest:
+                raise conflict("stale_time", f"day {body['day']} is before day {earliest}")
             event = route.decide(state, caller, params, body)  # reads only; may take long
         except ApiError as error:
             refusal = error
@@ -235,13 +240,17 @@ class Service:
         return Response(204)
 
     def _import(self, request: Request) -> Response:
-        lines, earlier_stage = transfer.import_lines(parse_json(request.body))
+        lines, stage = transfer.import_lines(parse_json(request.body))
         try:
             state = replay(lines)
         except (ApiError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise invalid("the export document cannot be restored") from exc
-        if earlier_stage and state is not None:  # it kept no history: nothing before its end
-            state.history_floor = state.highest_day
-            lines = lines + [encode({"floor": state.highest_day})]
+        if stage < 4 and state is not None:
+            end = state.highest_day
+            state.late_floor = end  # no late scan or `known` before its end (D-27)
+            lines = lines + [encode({"late_floor": end})]
+            if stage < 3:  # it kept no history: nothing before its end (D-19)
+                state.history_floor = end
+                lines.append(encode({"floor": end}))
         self._start_over(lines, state)
         return Response(204)

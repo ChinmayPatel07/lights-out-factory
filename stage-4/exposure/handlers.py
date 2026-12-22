@@ -110,29 +110,103 @@ def decide_advisory(state: State, caller: str, params: dict, body: dict) -> dict
         raise conflict("already_exists", "an advisory with that id exists")
     return {"t": "advisory", "advisory_id": body["advisory_id"], **_named(body["package"]),
             "ranges": [published for published, _ in body["ranges"]],
-            "severity": body["severity"], "likelihood": body["likelihood"], "day": body["day"]}
+            "severity": body["severity"], "likelihood": body["likelihood"], "day": body["day"],
+            "stage": 4}
 
 
 def respond_advisory(state: State, event: dict) -> tuple[int, dict]:
-    return 201, {"advisory": state.advisory_view(event["advisory_id"])}
+    status = 201 if event["t"] == "advisory" else 200
+    # Advisories and flags of stages 1-3 (imported) answer in their own shape, which a retry
+    # repeats; this stage's events carry "stage" or are of a kind those stages did not have.
+    revisions = "stage" in event or event["t"] in ("amendment", "withdrawal")
+    return status, {"advisory": state.advisory_view(event["advisory_id"], revisions)}
 
 
 def parse_day_only(body: Any) -> dict:
     return v.obj(body, "body", {"day": v.day})
 
 
+def parse_exploited(body: Any) -> dict:
+    parsed = v.obj(body, "body", {"day": v.day}, {"since": v.day})
+    if parsed.get("since", 0) > parsed["day"]:
+        raise invalid("since must be a day from 0 to day")
+    return parsed
+
+
+def _not_withdrawn(state: State, advisory_id: str) -> None:
+    if state.advisory_logs[advisory_id].withdrawn_day is not None:
+        raise conflict("withdrawn", "the advisory is withdrawn")
+
+
 def decide_exploited(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
-    if state.advisories[params["id"]].exploited_day is not None:
+    _not_withdrawn(state, params["id"])  # D-25: withdrawn, already_exploited, before_publication
+    advisory = state.advisories[params["id"]]
+    if advisory.exploited_day is not None:
         raise conflict("already_exploited", "the advisory is already flagged exploited")
-    return {"t": "exploited", "advisory_id": params["id"], "day": body["day"]}
-
-
-def respond_exploited(state: State, event: dict) -> tuple[int, dict]:
-    return 200, {"advisory": state.advisory_view(event["advisory_id"])}
+    if body.get("since", advisory.published_day) < advisory.published_day:
+        raise conflict("before_publication", "since is before the advisory's publication")
+    return {"t": "exploited", "advisory_id": params["id"], **body, "stage": 4}
 
 
 def read_advisory(state: State, caller: str, params: dict, query: dict) -> dict:  # pylint: disable=unused-argument
     return {"advisory": state.advisory_view(params["id"])}
+
+
+# ---- amendments and withdrawals (stage 4) -------------------------------------------------------
+
+def parse_amendment(body: Any) -> dict:
+    parsed = v.obj(body, "body", {"day": v.day},
+                   {"ranges": lambda value, where: value, "severity": v.integer(0, 100)})
+    if len(parsed) == 1:
+        raise invalid("an amendment needs ranges or severity")
+    return parsed
+
+
+def refine_amendment(state: State, params: dict, body: dict) -> dict:
+    """Check the amended ranges in the ecosystem of the advisory the path names."""
+    if "ranges" in body:
+        ecosystem = state.advisories[params["id"]].package[0]
+        body["ranges"] = v.ranges(ecosystem)(body["ranges"], "body.ranges")
+    return body
+
+
+def decide_amendment(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
+    _not_withdrawn(state, params["id"])
+    event = {"t": "amendment", "advisory_id": params["id"], "day": body["day"]}
+    if "ranges" in body:
+        event["ranges"] = [published for published, _ in body["ranges"]]
+    if "severity" in body:
+        event["severity"] = body["severity"]
+    return event
+
+
+def decide_withdrawal(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
+    _not_withdrawn(state, params["id"])
+    return {"t": "withdrawal", "advisory_id": params["id"], "day": body["day"]}
+
+
+# ---- accepted risk (stage 4) --------------------------------------------------------------------
+
+def parse_acceptance(body: Any) -> dict:
+    parsed = v.obj(body, "body", {"deployment_id": v.identifier, "advisory_id": v.identifier,
+                                  "until": v.day, "day": v.day})
+    if parsed["until"] < parsed["day"]:
+        raise invalid("until must be at least day")
+    return parsed
+
+
+def decide_acceptance(state: State, caller: str, params: dict, body: dict) -> dict:  # pylint: disable=unused-argument
+    if not visible_deployment(state, caller, body["deployment_id"]):  # D-25: a state refusal
+        raise not_found(f"no deployment {body['deployment_id']!r}")
+    if (body["deployment_id"], body["advisory_id"]) not in state.exposures:
+        raise conflict("not_exposed", "the deployment has no open exposure to that advisory")
+    return {"t": "acceptance", **body}
+
+
+def respond_acceptance(state: State, event: dict) -> tuple[int, dict]:  # pylint: disable=unused-argument
+    return 201, {"acceptance": {"deployment_id": event["deployment_id"],
+                                "advisory_id": event["advisory_id"], "from": event["day"],
+                                "until": event["until"]}}
 
 
 # ---- deployments and scans (§8) -----------------------------------------------------------------
@@ -265,13 +339,15 @@ def read_exposures(state: State, caller: str, params: dict, query: dict) -> dict
     if ecosystem is not None:
         v.ecosystem(ecosystem, "ecosystem")
     as_of = _as_of(state, query.get("as_of"))
+    known = _known(state, query.get("known"), as_of)
     if deployment_id is not None:
         deployment_ids = [deployment_id]
     elif role_of(caller) == "team":
         deployment_ids = state.team_deployments[caller.split(":", 1)[1]]
     else:
         deployment_ids = state.deployment_order
-    exposures, more = state.exposure_page(deployment_ids, ecosystem, after, limit, as_of)
+    exposures, more = state.exposure_page(deployment_ids, ecosystem, after, limit, as_of,
+                                           known)
     return {"exposures": exposures, "has_more": more}
 
 
@@ -295,18 +371,32 @@ def _after(raw: str | None) -> tuple[str, str] | None:
 def _as_of(state: State, raw: str | None) -> int | None:
     """An `as_of` day (stage 3, D-18): ASCII digits naming a day from the history floor (D-19)
     to the highest accepted day."""
+    return None if raw is None else _day_between(raw, "as_of", state.history_floor,
+                                                 state.highest_day)
+
+
+def _known(state: State, raw: str | None, as_of: int | None) -> int | None:
+    """A `known` day (stage 4): with `as_of`, a day from `as_of` (and the floor an import left,
+    D-27) to the highest accepted day."""
     if raw is None:
         return None
+    if as_of is None:
+        raise invalid("known needs as_of")
+    return _day_between(raw, "known", max(as_of, state.late_floor), state.highest_day)
+
+
+def _day_between(raw: str, name: str, low: int, high: int) -> int:
     digits = raw.lstrip("0") or "0"
     # Days are unbounded, so compare lengths before converting a long digit string.
-    if not (raw.isascii() and raw.isdigit() and len(digits) <= len(str(state.highest_day))) \
-            or not state.history_floor <= int(digits) <= state.highest_day:
-        raise invalid(f"as_of must be a day from {state.history_floor} to {state.highest_day}")
+    if not (raw.isascii() and raw.isdigit() and len(digits) <= len(str(high))) \
+            or not low <= int(digits) <= high:
+        raise invalid(f"{name} must be a day from {low} to {high}")
     return int(digits)
 
 
 def read_summary(state: State, caller: str, params: dict, query: dict) -> dict:  # pylint: disable=unused-argument
-    return state.summary_view(_as_of(state, query.get("as_of")))
+    as_of = _as_of(state, query.get("as_of"))
+    return state.summary_view(as_of, _known(state, query.get("known"), as_of))
 
 
 # ---- the route table ----------------------------------------------------------------------------
@@ -319,7 +409,10 @@ class Route:  # pylint: disable=too-many-instance-attributes
     check_path: Callable[[State, str, dict], None] | None = None
     read: Callable[[State, str, dict, dict], dict] | None = None
     parse: Callable[[Any], dict] | None = None
+    # A body check that needs the state, such as the ecosystem of the advisory in the path.
+    refine: Callable[[State, dict, dict], dict] | None = None
     decide: Callable[[State, str, dict, dict], dict] | None = None
+    late: bool = False  # dated up to LATE_SCAN_DAYS before the highest accepted day (scans)
 
 
 def _roles(*names: str) -> frozenset[str]:
@@ -336,11 +429,17 @@ ROUTES = (
     Route("POST", "/advisories", _roles("feed"),
           parse=parse_advisory, decide=decide_advisory),
     Route("POST", "/advisories/{id}/exploited", _roles("feed"), check_path=check_advisory,
-          parse=parse_day_only, decide=decide_exploited),
+          parse=parse_exploited, decide=decide_exploited),
+    Route("POST", "/advisories/{id}/amendments", _roles("feed"), check_path=check_advisory,
+          parse=parse_amendment, refine=refine_amendment, decide=decide_amendment),
+    Route("POST", "/advisories/{id}/withdrawal", _roles("feed"), check_path=check_advisory,
+          parse=parse_day_only, decide=decide_withdrawal),
+    Route("POST", "/acceptances", _roles("ops", "team"),
+          parse=parse_acceptance, decide=decide_acceptance),
     Route("GET", "/advisories/{id}", _roles("ops"), check_path=check_advisory,
           read=read_advisory),
     Route("POST", "/deployments/{id}/scans", _roles("scanner"), check_path=check_deployment,
-          parse=parse_scan, decide=decide_scan),
+          parse=parse_scan, decide=decide_scan, late=True),
     Route("POST", "/deployments/{id}/changes", _roles("ops"), check_path=check_deployment,
           parse=parse_change, decide=decide_change),
     Route("GET", "/deployments/{id}", _roles("ops", "team"), check_path=check_deployment,
@@ -377,7 +476,9 @@ def match(method: str, path: str) -> tuple[Route, dict] | None:
 # journal reaches that same state, so an accepted change's answer need not be journalled (§12).
 _RESPONDERS = {
     "release": respond_release, "yank": respond_yank, "freeze": respond_freeze,
-    "advisory": respond_advisory, "exploited": respond_exploited, "scan": respond_deployment,
+    "advisory": respond_advisory, "exploited": respond_advisory,
+    "amendment": respond_advisory, "withdrawal": respond_advisory,
+    "acceptance": respond_acceptance, "scan": respond_deployment,
     "change": respond_deployment, "token": respond_token, "plan": respond_plan,
 }
 

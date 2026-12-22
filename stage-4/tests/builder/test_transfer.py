@@ -207,7 +207,7 @@ def test_a_stage_2_export_imports_with_exact_retries_and_a_history_floor(tmp_pat
     # A stage-3 export of it keeps the floor; a reset clears it.
     again = Service(str(tmp_path / "again.jsonl"))
     exported = service.handle(Request("GET", "/_test/export", "", {}, b"")).body
-    assert json.loads(exported)["format"] == "exposure-export/3"
+    assert json.loads(exported)["format"] == "exposure-export/4"
     assert again.handle(Request("POST", "/_test/import", "", {}, exported)).status == 204
     assert get(again, "/summary", "as_of=8")[0] == 422
     assert get(Service(str(tmp_path / "again.jsonl")), "/summary", "as_of=8")[0] == 422

@@ -1,17 +1,19 @@
-"""What the fleet looked like at the end of each earlier day (stage 3, "Reading the past").
+"""What the fleet looked like at the end of earlier days (stage 3 "Reading the past", stage 4).
 
-Accepted days never go down (§3), so every history is a list of (day, value) appended in day
-order; a value recorded again on the same day replaces that day's. The value at the end of day
-`d` is the last one recorded on a day at most `d`. Nothing here walks the fleet: the state records
-what an event changed once the event is applied, and each read looks up one key per item it
-returns.
+`Timeline` keeps one value per day for what changes only going forward (a deployment's
+criticality and windows). `Ledgers` keeps the risk totals at the end of each day that saw a
+change: the totals of the day in progress (`live`) and a snapshot per earlier day. Each snapshot
+answers for its day and every day up to the next snapshot.
+
+A late scan or a late exploit flag (stage 4) changes snapshots of earlier days. Each such change
+is kept as a delta with the position of the request that made it, so the totals of a day as they
+were known before a given request (`known`, D-31) are the snapshot without the later deltas.
 """
 
 import bisect
-from collections.abc import Hashable
 from typing import Any
 
-from .risk import RiskLedger
+from .risk import RiskLedger, Weight
 
 
 class Timeline:
@@ -24,12 +26,10 @@ class Timeline:
         self.values: list[Any] = []
 
     def record(self, day: int, value: Any) -> None:
-        """`value` holds from the end of `day` on; None is also what a new timeline holds."""
+        """`value` holds from the end of `day` on."""
         if self.days and self.days[-1] == day:
             self.values[-1] = value
-            return
-        unchanged = self.values[-1] == value if self.values else value is None
-        if not unchanged:
+        elif not self.values or self.values[-1] != value:
             self.days.append(day)
             self.values.append(value)
 
@@ -37,65 +37,61 @@ class Timeline:
         index = bisect.bisect_right(self.days, day) - 1
         return self.values[index] if index >= 0 else default
 
-    def last(self, default: Any = None) -> Any:
-        return self.values[-1] if self.values else default
+
+class Snapshot:
+    __slots__ = ("day", "ledger", "deltas")
+
+    def __init__(self, day: int, ledger: RiskLedger, deltas: list) -> None:
+        self.day = day
+        self.ledger = ledger
+        self.deltas: list[tuple[int, Weight, int]] = deltas  # (position, weight, sign), in order
+
+    def move(self, position: int, old: Weight | None, new: Weight | None) -> None:
+        for weight, sign in ((old, -1), (new, 1)):
+            if weight is not None:
+                self.ledger.add(weight, sign)
+                self.deltas.append((position, weight, sign))
+
+    def known_before(self, position: int) -> RiskLedger:
+        """The totals without the changes of requests at `position` or later."""
+        later = len(self.deltas) - bisect.bisect_left(self.deltas, (position,))
+        if not later:
+            return self.ledger
+        ledger = self.ledger.copy()
+        for _, weight, sign in self.deltas[-later:]:
+            ledger.add(weight, -sign)
+        return ledger
 
 
-class History:
-    """Timelines keyed by what they describe, and the risk totals at the end of each day."""
-
+class Ledgers:
     def __init__(self) -> None:
-        self._timelines: dict[Hashable, Timeline] = {}
-        # deployment_id -> {advisory id: its package's ecosystem} ever exposed
-        self._ever: dict[str, dict[str, str]] = {}
-        # (deployment_id, ecosystem or None) -> those advisory ids, sorted when first read
-        self._ever_sorted: dict[tuple[str, str | None], list[str]] = {}
-        self._ledger_days: list[int] = []
-        self._ledgers: list[RiskLedger] = []
+        self.live = RiskLedger()
+        self._days: list[int] = []
+        self._snapshots: list[Snapshot] = []
 
-    def record(self, name: Hashable, day: int, value: Any) -> None:
-        timeline = self._timelines.get(name)
-        if timeline is None:
-            if value is None:
-                return  # a new timeline holds None already
-            timeline = self._timelines[name] = Timeline()
-        timeline.record(day, value)
+    def close_day(self, day: int) -> None:
+        """Keep the totals as they stand at the end of `day`, before a later day begins."""
+        self._days.append(day)
+        self._snapshots.append(Snapshot(day, self.live.copy(), []))
 
-    def at(self, name: Hashable, day: int, default: Any = None) -> Any:
-        timeline = self._timelines.get(name)
-        return default if timeline is None else timeline.at(day, default)
+    def at(self, day: int, known_before: int | None = None) -> RiskLedger:
+        """The totals for `day` (below the live day), optionally as known before a position."""
+        index = bisect.bisect_right(self._days, day) - 1
+        if index < 0:
+            return RiskLedger()
+        snapshot = self._snapshots[index]
+        return snapshot.ledger if known_before is None else snapshot.known_before(known_before)
 
-    def last(self, name: Hashable, default: Any = None) -> Any:
-        timeline = self._timelines.get(name)
-        return default if timeline is None else timeline.last(default)
-
-    # ---- exposures ------------------------------------------------------------------------
-
-    def note_exposure(self, deployment_id: str, advisory_id: str, ecosystem: str) -> None:
-        """Remember that this deployment was once exposed to this advisory."""
-        ever = self._ever.setdefault(deployment_id, {})
-        if advisory_id not in ever:
-            ever[advisory_id] = ecosystem
-            self._ever_sorted.pop((deployment_id, None), None)
-            self._ever_sorted.pop((deployment_id, ecosystem), None)
-
-    def ever_exposed(self, deployment_id: str, ecosystem: str | None) -> list[str]:
-        """The advisory ids this deployment was ever exposed to, sorted."""
-        scope = (deployment_id, ecosystem)
-        ever = self._ever_sorted.get(scope)
-        if ever is None:
-            ever = self._ever_sorted[scope] = sorted(
-                advisory_id for advisory_id, eco in self._ever.get(deployment_id, {}).items()
-                if ecosystem is None or eco == ecosystem)
-        return ever
-
-    # ---- risk totals ----------------------------------------------------------------------
-
-    def close_day(self, day: int, ledger: RiskLedger) -> None:
-        """Keep the risk totals as they stand at the end of `day`, before a later day begins."""
-        self._ledger_days.append(day)
-        self._ledgers.append(ledger.copy())
-
-    def ledger_at(self, day: int) -> RiskLedger:
-        index = bisect.bisect_right(self._ledger_days, day) - 1
-        return self._ledgers[index] if index >= 0 else RiskLedger()
+    def snapshots_from(self, day: int, split: bool) -> list[Snapshot]:
+        """The snapshots answering for `day` and later days. With `split`, `day` gets a snapshot
+        of its own first (a copy of the one answering for it, deltas included), so that a change
+        from `day` on leaves the days before it alone."""
+        index = bisect.bisect_right(self._days, day) - 1
+        if index < 0:
+            return self._snapshots[:]
+        if split and self._days[index] != day:
+            source = self._snapshots[index]
+            index += 1
+            self._days.insert(index, day)
+            self._snapshots.insert(index, Snapshot(day, source.ledger.copy(), list(source.deltas)))
+        return self._snapshots[index:]

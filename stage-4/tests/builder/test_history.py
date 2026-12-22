@@ -87,16 +87,9 @@ def expected_at(lines, day):
     kept = [lines[0]] + [line for line in lines[1:]
                          if json.loads(line)["e"] is None or json.loads(line)["e"]["day"] <= day]
     state = replay(kept)
-    exposures = []
-    for key in sorted(state.exposures):
-        view = state.exposure_view(key)
-        exploited_day = state.advisories[key[1]].exploited_day
-        view["exploited"] = exploited_day is not None and exploited_day <= day
-        view["overdue"] = day > view["fix_by"]
-        exposures.append(view)
+    exposures, _ = state.exposure_page(state.deployment_order, None, None, 10 ** 6, day)
     deployments = {d: state.deployment_view(d) for d in DEPLOYMENTS}
-    return exposures, state.history.ledger_at(day).summary(day) if day < state.highest_day \
-        else state._risk.summary(day), deployments  # pylint: disable=protected-access
+    return exposures, state.summary_view(day), deployments
 
 
 def all_exposures(service, query):

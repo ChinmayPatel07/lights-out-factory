@@ -18,17 +18,20 @@ import zlib
 
 from .errors import invalid
 
-FORMAT = "exposure-export/3"
+FORMAT = "exposure-export/4"
+STAGE_3_FORMAT = "exposure-export/3"
 STAGE_2_FORMAT = "exposure-export/2"
 STAGE_1_FORMAT = "exposure-export/1"
-# The digest key of each format this service can import: its own and the earlier stages', whose
-# journal events are a subset of this stage's (stage-1 packages are plain, stage-2 releases
-# require nothing).
+# The digest key of each format this service can import, and the stage that wrote it: its own
+# and the earlier stages', whose journal events are a subset of this stage's (stage-1 packages
+# are plain, stage-2 releases require nothing, stage-3 advisories are never amended).
 _KEYS = {
     STAGE_1_FORMAT: b"exposure-stage-1-export-integrity",
     STAGE_2_FORMAT: b"exposure-stage-2-export-integrity",
-    FORMAT: b"exposure-stage-3-export-integrity",
+    STAGE_3_FORMAT: b"exposure-stage-3-export-integrity",
+    FORMAT: b"exposure-stage-4-export-integrity",
 }
+_STAGES = {STAGE_1_FORMAT: 1, STAGE_2_FORMAT: 2, STAGE_3_FORMAT: 3, FORMAT: 4}
 # Bounds the decompressed journal so that a forged document cannot exhaust memory.
 MAX_JOURNAL_BYTES = 1 << 30
 
@@ -58,15 +61,15 @@ class Exporter:
                           separators=(",", ":")).encode("utf-8")
 
 
-def import_lines(document: object) -> tuple[list[str], bool]:
-    """The journal lines of a document this service or an earlier stage's produced, and whether
-    it was an earlier stage's; 422 for anything else."""
+def import_lines(document: object) -> tuple[list[str], int]:
+    """The journal lines of a document this service or an earlier stage's produced, and the
+    stage that produced it; 422 for anything else."""
     if not isinstance(document, dict) or not isinstance(document.get("format"), str):
         raise invalid("not an export document of this service")
     if document["format"] == STAGE_1_FORMAT and set(document) == {"format", "lines", "digest"}:
         lines = _stage_1_lines(document["lines"])
         data = b"".join(line.encode("utf-8") + b"\n" for line in lines)
-    elif document["format"] in (STAGE_2_FORMAT, FORMAT) \
+    elif document["format"] in (STAGE_2_FORMAT, STAGE_3_FORMAT, FORMAT) \
             and set(document) == {"format", "journal", "digest"}:
         data = _decompress(document["journal"])
         # Each line ends in a newline; a never-reset service has an empty journal and no lines.
@@ -78,7 +81,7 @@ def import_lines(document: object) -> tuple[list[str], bool]:
     if lines is None or not isinstance(digest, str) or not digest.isascii() \
             or not hmac.compare_digest(digest.encode("ascii"), _digest(data, document["format"])):
         raise invalid("the export document is altered or foreign")
-    return lines, document["format"] != FORMAT
+    return lines, _STAGES[document["format"]]
 
 
 def _digest(data: bytes, document_format: str) -> bytes:
