@@ -43,6 +43,12 @@ asks nothing, yet the same pass still adds what costs no slot: a deployment that
 whose release a bundle buys already takes it too, where that closes weight. That search has a
 budget of its own (RIDE_NODES), spent on the pairs with the most to gain first.
 
+The fill has a short way (`_fill_free`) for when the slots are no object, as on a plan whose picks
+leave most of them: each deployment's pairs get their sets with no thought of the slots, each
+deployment on its own, and what a deployment got is kept while its pairs, the upgrades planned for
+it and the rules are as they were. It makes the very plan `_fill` makes (the pairs of tied
+packages in the same order, the same releases), and gives way to `_fill` where that is not so.
+
 docs/OPTIMIZATION.md records what each rule is worth.
 
 Speed: all requests share one lock, so a plan must not redo the whole fleet's work. A Memo keeps
@@ -58,9 +64,9 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from heapq import heapify, heappop, heappush, heapreplace, merge
 from itertools import repeat
-from operator import itemgetter, mul
+from operator import attrgetter, itemgetter, mul
 
-from .model import (Advisory, Deployment, Exposure, Package, PlanInput, Upgrade, shares_slots)
+from .model import Advisory, Deployment, Exposure, Package, PlanInput, Upgrade, shares_slots
 from .requires import Rules, span
 from .versions import VersionKey
 
@@ -73,6 +79,7 @@ NEVER = 1 << 62     # a day that does not come
 NODES = 30000       # search nodes one plan may spend on sets of upgrades (rule 4)
 RIDE_NODES = 1000   # and, once every slot is taken, on sets that cost no slot
 NO_LIMIT = 1 << 30  # slots, for a search that does not look at them
+FREE_SAMPLE = 8     # deployments the free fill looks at before it judges the slots
 SCALE = 720720      # value per slot of a set is value * SCALE // slots
 BLOCKED = 8         # a deployment's pairs that only a set can close, looked at each plan
 LOOKS = 48          # plain pairs whose sets one plan looks for, beyond the picks
@@ -83,45 +90,46 @@ MOVES = 5           # most upgrades in a set looked at
 Exposed = tuple[tuple[str, int], ...]       # a pair's open (advisory id, fix-by day), sorted
 
 STATS = {"searches": 0, "short": 0, "binding": 0, "sets": 0, "bought": 0, "bundled": 0,
-         "settled": 0, "settled_kept": 0, "along": 0, "along_kept": 0}
+         "settled": 0, "settled_kept": 0, "along": 0, "along_kept": 0, "free": 0,
+         "instead": 0}
 # for benchmarks: searches begun, plans that ran out, plans whose picks used every slot, those
 # among them that bought sets, the sets bought, and those that serve more than one deployment;
-# deployments whose moves were settled or brought along, and how many of them as the plan before
+# deployments whose moves were settled or brought along, and how many of them as the plan before;
+# the fills made by the short way, and those it gave up for a release the plan buys already
 
 
 class Scores:
     """What moving a pair to each mark is worth, for criticality 1: every pair with the same
     exposures and first newer mark shares it."""
     __slots__ = ("since", "until", "unit", "best", "mark", "closable", "scaled", "releases",
-                 "raw", "order", "source")
+                 "raw", "order", "source", "shape")
 
-    def __init__(self, since: int, until: int, unit: list[int], closable: bool,
+    def __init__(self, since: int, until: int, unit: list[int], shape: tuple[bool, list[int]],
                  releases: list[int], raw: list[int], source: tuple):
         self.since, self.until = since, until       # the days it holds
         self.unit = unit                            # per mark, never below 0
         self.releases = releases                    # per mark, the release it stands for
         self.raw = raw                              # per mark, what a move there gains, signed
         self.source = source                        # (catalog, exposed, first)
-        self.order: tuple[int, list[int]] | None = None
+        self.order: tuple[int, list[int], tuple[int, ...]] | None = None
         self.best = max(unit, default=0)
         self.mark = -1                              # the newest mark worth `best`
         if self.best:
             self.mark = len(unit) - 1
             while unit[self.mark] != self.best:
                 self.mark -= 1
-        self.closable = closable                    # some upgrade closes an exposure
+        self.shape = shape                          # see `Catalog.shape`
+        self.closable = shape[0]                    # some upgrade closes an exposure
         self.scaled: dict[int, dict[int, int]] = {}
 
-    def closing(self) -> tuple[int, list[int]]:
+    def closing(self) -> tuple[int, list[int], tuple[int, ...]]:
         """The gain (at criticality 1) of the best mark that closes an exposure, and the marks
-        that do, best first (the newest of equals)."""
+        that do, best first (the newest of equals), also as a tuple."""
         found = self.order
         if found is None:
-            catalog, exposed, first = self.source
-            marks = sorted((m for m in range(first, len(self.raw))
-                            if catalog.closes(exposed, first, m)),
-                           key=lambda m: (-self.raw[m], -m))
-            found = self.order = (self.raw[marks[0]] if marks else 0, marks)
+            raw = self.raw
+            marks = sorted(self.shape[1], key=lambda m: (-raw[m], -m))
+            found = self.order = (raw[marks[0]] if marks else 0, marks, tuple(marks))
         return found
 
     def times(self, factor: int) -> dict[int, int]:
@@ -143,7 +151,8 @@ class Catalog:
     scores are lists by mark.
     """
     __slots__ = ("releases", "advisories", "shared", "since", "until", "index", "urgency",
-                 "marks", "covered", "clear", "scored", "masks", "clears")
+                 "marks", "covered", "clear", "scored", "masks", "clears", "unopened", "layout",
+                 "reach")
 
     def __init__(self, package: Package, releases: tuple[VersionKey, ...],
                  advisories: list[Advisory], day: int):
@@ -167,10 +176,17 @@ class Catalog:
                          for mark in range(bisect_left(self.marks, start),
                                            bisect_left(self.marks, stop))]
                         for found in spans]
+        self.unopened = [0] * len(self.marks)       # per mark, what the advisories over it are
+        for number, found in enumerate(self.covered):   # worth to a deployment they are not open in
+            value = self.urgency[number] * AHEAD
+            for mark in found:
+                self.unopened[mark] += value
         hit = {mark for marks in self.covered for mark in marks}
         self.clear = [mark for mark in range(len(self.marks)) if mark not in hit]
         self.clears = frozenset(self.clear)
         self.scored: dict[tuple[Exposed, int], Scores] = {}
+        self.layout: int | None = None      # which releases and marks, as `Memo.layouts` numbers it
+        self.reach: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {}   # see `Pair.evaluate`
         self.masks: list[int] | None = None         # per mark, the mask of its stretch
 
     def version(self, release: int) -> VersionKey:
@@ -212,18 +228,25 @@ class Catalog:
                 lateness = OVERDUE * AHEAD
             number = self.index[advisory_id]
             values[number] = self.urgency[number] * lateness
-        gains = [sum(values.values())] * len(self.marks)
-        for number, marks in enumerate(self.covered):
-            value = values.get(number)
-            if value is None:       # not open yet: moving into its range would open it
-                value = self.urgency[number] * AHEAD
-            for mark in marks:
-                gains[mark] -= value
+        total = sum(values.values())
+        # Moving into the range of an advisory that is not open yet would open it (at AHEAD).
+        gains = [total - value for value in self.unopened]
+        for number, value in values.items():
+            more = value - self.urgency[number] * AHEAD
+            if more:
+                for mark in self.covered[number]:
+                    gains[mark] -= more
         return gains, until
 
-    def closes(self, exposed: Exposed, first: int, mark: int) -> bool:
-        """Whether a move to this mark is an upgrade that closes at least one exposure."""
-        return mark >= first and any(mark not in self.covered[self.index[a]] for a, _ in exposed)
+    def shape(self, exposed: Exposed, first: int) -> tuple[bool, list[int]]:
+        """Whether some upgrade closes an exposure of the pair, and the marks of the upgrades that
+        close at least one (a move to a mark newer than the running one that not every exposure's
+        advisory covers). What the advisories cover, not what they weigh: the same on every day."""
+        covered = [self.covered[self.index[a]] for a, _ in exposed]
+        count = len(self.marks) - first
+        closable = any(len(found) - bisect_left(found, first) < count for found in covered)
+        return closable, [mark for mark in range(first, len(self.marks))
+                          if any(mark not in found for found in covered)]
 
     def scores(self, exposed: Exposed, first: int, day: int) -> Scores:
         found = self.scored.get((exposed, first))
@@ -233,26 +256,30 @@ class Catalog:
             for mark in self.clear:
                 gains[mark] *= CLEARS_ALL
             unit = [0] * first + [g if g > 0 else 0 for g in gains[first:]]
-            count = len(self.marks) - first
-            closable = any(
-                len(covered) - bisect_left(covered, first) < count
-                for covered in (self.covered[self.index[a]] for a, _ in exposed))
-            found = self.scored[exposed, first] = Scores(day, until, unit, closable, self.marks,
+            shape = self.shape(exposed, first) if found is None else found.shape
+            found = self.scored[exposed, first] = Scores(day, until, unit, shape, self.marks,
                                                          raw, (self, exposed, first))
         return found
 
 
 class Pair:
-    """One (deployment, package) with open exposures: what it is scored from, and the scores.
+    """One (deployment, package) with open exposures: what it is scored from, and the scores. A
+    pair is a function of its package, exposures, running version and the running versions of what
+    is tied to the package, so deployments that agree on them share one (`Memo.pair`).
 
     `allowed` is the mask of releases rule 3 lets the package move to with nothing else moving.
     `picks` lists, for each mark's stretch with such a release, the newest one (None when every
-    mark is itself allowed, so the scores are the shared ones): `release` is the best of them."""
-    __slots__ = ("exposed", "running", "criticality", "near", "epoch", "catalog", "first",
-                 "scores", "allowed", "picks", "best", "release", "vectors", "free", "blocked")
+    mark is itself allowed, so the scores are the shared ones): `release` is the best of them.
+    `changed` is the plan (`Memo.tick`) in which what is derived from its scores last changed;
+    `token` stands for everything the fill reads of it (its package, catalog, the marks that close
+    in order, and `allowed`), None when no upgrade closes an exposure."""
+    __slots__ = ("package", "exposed", "running", "near", "epoch", "catalog", "first", "scores",
+                 "allowed", "picks", "best", "release", "vectors", "free", "blocked", "changed",
+                 "token", "negtop")
 
-    def __init__(self, exposed: Exposed, running: VersionKey, criticality: int, near: tuple):
-        self.exposed, self.running, self.criticality = exposed, running, criticality
+    def __init__(self, package: Package, exposed: Exposed, running: VersionKey, near: tuple):
+        self.package = package
+        self.exposed, self.running = exposed, running
         self.near = near            # the running versions of the packages it is tied to
         self.epoch = -1
         self.catalog: Catalog | None = None     # not scored yet
@@ -264,10 +291,15 @@ class Pair:
         self.vectors: dict[int, dict[int, int]] = {}
         self.free = True            # every mark is allowed
         self.blocked: tuple[int, int] | None = None     # (mark, score) a set could reach
+        self.changed = -1
+        self.token: int | None = None
+        self.negtop = 0             # minus the gain of the best mark that closes an exposure
 
-    def evaluate(self, catalog: Catalog, day: int, rules: Rules, package: Package,
-                 packages: Mapping[Package, VersionKey]) -> bool:
-        """Score the pair; whether its scores or the releases it may move to changed."""
+    def evaluate(self, catalog: Catalog, day: int, memo: "Memo", package: Package,
+                 packages: Mapping[Package, VersionKey], tick: int) -> None:
+        """Score the pair; `changed` is set to `tick` if its scores or the releases it may move
+        to changed."""
+        rules = memo.rules
         epoch = rules.epoch.get(package, 0)
         if catalog is not self.catalog or epoch != self.epoch:
             self.catalog, self.first, self.epoch, self.scores = (
@@ -278,23 +310,46 @@ class Pair:
             self.free = self.allowed == newer >> at << at
         scores = catalog.scores(self.exposed, self.first, day)
         if scores is self.scores:
-            return False
-        self.scores, self.vectors = scores, {}
+            return
+        self.scores, self.vectors, self.changed = scores, {}, tick
+        if scores.closable:
+            top, _, order = scores.closing()
+            layout = catalog.layout
+            if layout is None:
+                layout = catalog.layout = memo.layouts.setdefault(
+                    (catalog.releases, tuple(catalog.marks)), len(memo.layouts))
+            key = package, layout, order, self.allowed
+            token = memo.tokens.get(key)
+            if token is None:
+                if len(memo.tokens) > 100000:
+                    memo.tokens.clear()
+                memo.made += 1
+                token = memo.tokens[key] = memo.made
+            self.token, self.negtop = token, -top
+        else:
+            self.token = None
         if self.free:
             self.picks = None
             self.blocked = None
             self.best, self.release = scores.best, (scores.releases[scores.mark] if scores.best
                                                     else -1)
-            return True
-        picks, best, release = [], 0, -1
+            return
         masks = catalog.stretches()
-        for mark in range(self.first, len(masks)):
-            found = self.allowed & masks[mark]
-            if found:
-                at = found.bit_length() - 1
-                picks.append((at, scores.unit[mark]))
-                if scores.unit[mark] >= best and scores.unit[mark]:
-                    best, release = scores.unit[mark], at
+        reach = catalog.reach.get((self.first, self.allowed))
+        if reach is None:       # the marks with a release that is allowed, and the newest of them
+            found = []
+            for mark in range(self.first, len(masks)):
+                there = self.allowed & masks[mark]
+                if there:
+                    found.append((mark, there.bit_length() - 1))
+            reach = catalog.reach[self.first, self.allowed] = tuple(found)
+        unit = scores.unit
+        picks, best, release = [], 0, -1
+        for mark, at in reach:
+            value = unit[mark]
+            picks.append((at, value))
+            if value >= best and value:
+                best, release = value, at
         self.picks, self.best, self.release = picks, best, release
         # The most valuable mark that closes something and that no release allowed alone reaches.
         blocked = None
@@ -304,7 +359,6 @@ class Pair:
                     blocked is None or (unit, mark) > (blocked[1], blocked[0])):
                 blocked = mark, unit
         self.blocked = blocked
-        return True
 
     def vector(self, factor: int) -> dict[int, int]:
         """Release -> weighted score for this pair."""
@@ -319,11 +373,13 @@ class Pair:
 class Fleet:
     """One deployment's pairs, ranked."""
     __slots__ = ("deployment", "exposures", "criticality", "factor", "pairs", "catalogs",
-                 "since", "until", "stamp", "plain", "shared", "closable", "weighted", "ranking",
-                 "sets", "sets_stamp", "rows", "comps", "blocked")
+                 "since", "until", "stamp", "plain", "shared", "closing", "grouped", "weighted",
+                 "ranking", "sets", "sets_stamp", "rows", "comps", "blocked", "built", "filled",
+                 "rules_stamp")
 
     def __init__(self, deployment: Deployment, exposures: Sequence[Exposure],
-                 advisories: Mapping[str, Advisory], before: "Fleet | None", rules: Rules):
+                 advisories: Mapping[str, Advisory], before: "Fleet | None", memo: "Memo"):
+        rules = memo.rules
         self.deployment, self.exposures = deployment, exposures
         self.criticality = deployment.criticality
         # The rank factor on each weekday the deployment has a window.
@@ -340,14 +396,20 @@ class Fleet:
             near = tuple(packages.get(q) for q in rules.near(package))
             pair = before.pairs.get(package) if before else None
             if (pair is None or pair.exposed != exposed or pair.running != running
-                    or pair.criticality != deployment.criticality or pair.near != near):
-                pair = Pair(exposed, running, deployment.criticality, near)
+                    or pair.near != near):
+                pair = memo.pair(package, exposed, running, near)
             self.pairs[package] = pair
         self.catalogs: list[Catalog | None] | None = None     # what the ranking was made from
         self.since = self.until = self.stamp = 0
+        self.built = -1             # the plan (`Memo.tick`) that made the lists below
+        self.rules_stamp = -1       # the rules' stamp it was scored under
         self.plain: list[tuple[int, Package, int]] = []       # (-score, package, release), sorted
         self.shared: list[tuple[Package, Pair]] = []
-        self.closable: list[Package] = []
+        # The pairs some upgrade closes an exposure of, by package; and, once the short way of the
+        # fill asks (`group`), those pairs and what the fill reads of them in the order it takes.
+        self.closing: list[Pair] = []
+        self.grouped: tuple[list[Pair], tuple[int, ...]] | None = None
+        self.filled: "Filled | None" = None     # what the fill found for the deployment
         self.weighted: dict[int, list] = {}                   # weekday -> (package, vector)
         self.ranking = None         # a new object whenever the ranking changes
         # (package, stretch mask, the deployment's moves) -> (set of moves or None, nodes it took):
@@ -359,19 +421,17 @@ class Fleet:
         self.rows: tuple | None = None      # (ranking, rows of the fill)
         self.blocked: list[tuple[Package, Pair]] = []   # pairs only a set can close best
 
-    def fill_rows(self, deployment_id: str) -> list[tuple]:
+    def fill_rows(self, deployment_id: str, shared: bool = False) -> list[tuple]:
         """The pairs a set of upgrades might close, as ((-gain, deployment, package), pair), the
-        most to gain first."""
+        most to gain first; with `shared`, those of shared packages."""
         found = self.rows
         if found is None or found[0] is not self.ranking:
-            rows = []
-            for package in self.closable:
-                pair = self.pairs[package]
-                top = pair.scores.closing()[0]
-                rows.append(((-pair.criticality * top, deployment_id, package), pair))
-            rows.sort(key=lambda row: row[0])
-            found = self.rows = (self.ranking, rows)
-        return found[1]
+            weight = self.criticality
+            rows = [((weight * pair.negtop, deployment_id, pair.package), pair)
+                    for pair in self.closing]
+            rows.sort(key=itemgetter(0))
+            found = self.rows = (self.ranking, rows, [row for row in rows if row[1].catalog.shared])
+        return found[2] if shared else found[1]
 
     def tie(self, rules: Rules, package: Package
             ) -> tuple[frozenset[Package], tuple[Package, ...]]:
@@ -384,7 +444,12 @@ class Fleet:
         found = self.comps.get(package)
         if found is None:
             members = rules.component(self.deployment.packages, package)
-            found = self.comps[package] = members, tuple(sorted(members))
+            found = members, tuple(sorted(members))
+            if package in self.deployment.packages:     # then each member has the same component
+                for one in members:
+                    self.comps[one] = found
+            else:
+                self.comps[package] = found
         return found
 
     def made_from(self, deployment: Deployment, exposures: Sequence[Exposure]) -> bool:
@@ -401,46 +466,86 @@ class Fleet:
             self.exposures = exposures
         return True
 
-    def refresh(self, catalogs: dict[Package, Catalog], day: int, stamp: int,
-                rules: Rules) -> None:
-        """Score the pairs whose package has changed, or whose weights have by `day`."""
-        found = list(map(catalogs.get, self.pairs))
-        epochs = list(map(rules.epoch.get, self.pairs, repeat(0)))
+    def refresh(self, catalogs: dict[Package, Catalog], day: int, stamp: int, memo: "Memo",
+                tick: int) -> None:
+        """Score the pairs whose package has changed, or whose weights have by `day`, and make
+        the lists again if any pair's scores (shared with other deployments') changed."""
+        pairs, rules = self.pairs, memo.rules
+        found = list(map(catalogs.get, pairs))
+        if found == self.catalogs and self.rules_stamp == rules.stamp \
+                and self.since <= day < self.until:
+            # Some other package was read afresh: none of the catalogs and rules of this fleet's
+            # pairs changed, and the weights of none have by `day`. (Nor can another deployment's
+            # have changed a pair it shares: that happens only when the weights run out, for all.)
+            self.stamp = stamp
+            return
+        epochs = list(map(rules.epoch.get, pairs, repeat(0)))
         changed = found != self.catalogs
         since, until = 0, NEVER
         packages = self.deployment.packages
-        for (package, pair), catalog, epoch in zip(self.pairs.items(), found, epochs):
+        built = self.built
+        for package, catalog, epoch in zip(pairs, found, epochs):
             if catalog is None:     # nothing of the package is installable
                 continue
+            pair = pairs[package]
             scores = pair.scores
             if (pair.catalog is not catalog or epoch != pair.epoch
                     or not scores.since <= day < scores.until):
-                changed = pair.evaluate(catalog, day, rules, package, packages) or changed
+                if epoch != pair.epoch:     # the rules changed: what it is tied to may have too
+                    near = tuple(map(packages.get, rules.near(package)))
+                    if near != pair.near:
+                        pair = pairs[package] = memo.pair(package, pair.exposed, pair.running,
+                                                          near)
+                pair.evaluate(catalog, day, memo, package, packages, tick)
                 scores = pair.scores
+            if pair.changed > built:
+                changed = True
             if scores.since > since:
                 since = scores.since
             if scores.until < until:
                 until = scores.until
-        self.since, self.until, self.stamp = since, until, stamp
+        self.since, self.until, self.stamp, self.built = since, until, stamp, tick
+        if self.rules_stamp != rules.stamp:
+            self.grouped = None         # what is tied may be other
+        self.rules_stamp = rules.stamp
         if changed:
             self.catalogs, self.ranking = found, object()
-            self.plain, self.shared, self.closable, self.weighted = [], [], [], {}
-            for (package, pair), catalog in zip(self.pairs.items(), found):
+            plain, shared, closing, blocked = [], [], [], []
+            weight = self.criticality
+            for (package, pair), catalog in zip(pairs.items(), found):
                 if catalog is None:
                     continue
-                if pair.scores.closable:
-                    self.closable.append(package)
+                if pair.token is not None:
+                    closing.append(pair)
+                if pair.blocked:
+                    blocked.append((-pair.blocked[1], package, pair))
                 if not pair.best:
                     continue
                 if catalog.shared:
-                    self.shared.append((package, pair))
+                    shared.append((package, pair))
                 else:
-                    self.plain.append((-self.criticality * pair.best, package, pair.release))
-            self.plain.sort()
-            blocked = [(-pair.blocked[1], package, pair) for (package, pair), catalog
-                       in zip(self.pairs.items(), found) if catalog is not None and pair.blocked]
+                    plain.append((-weight * pair.best, package, pair.release))
+            plain.sort()
             blocked.sort(key=lambda row: row[:2])
+            self.plain, self.shared, self.weighted = plain, shared, {}
             self.blocked = [(package, pair) for _, package, pair in blocked[:BLOCKED]]
+            self.closing, self.grouped = closing, None
+
+    def group(self, rules: Rules) -> tuple[list[Pair], tuple[int, ...]]:
+        """The pairs some upgrade closes an exposure of in the order the short way of the fill
+        takes them, and what it reads of them in that order: the pairs of one deployment that are
+        tied (see `tie`) the most to gain first, as the fill of the slots does; the groups of tied
+        pairs do not read each other's, so they come one after the other (in the order of their
+        first package). Made when asked, as only that path needs it."""
+        found = self.grouped
+        if found is None:
+            closing = self.closing
+            if len(closing) > 1:
+                tie, weight = self.tie, self.criticality
+                closing = sorted(closing, key=lambda pair: (tie(rules, pair.package)[1][0],
+                                                            weight * pair.negtop, pair.package))
+            found = self.grouped = closing, tuple(map(attrgetter("token"), closing))
+        return found
 
     def on(self, weekday: int) -> list[tuple[Package, dict[int, int]]]:
         """The shared pairs' scores as they rank on this weekday."""
@@ -473,6 +578,38 @@ class Memo:
         # there): each is read only for the same deployment, rules and moves.
         self.settled: dict[str, tuple] = {}
         self.along: dict[str, tuple] = {}
+        self.tick = 0       # the plans made, to tell which a pair last changed in
+        self.layouts: dict[tuple, int] = {}     # (releases, marks) -> a number, for `Pair.token`
+        # Pairs by (package, exposures, running, running of those tied to it), shared by every
+        # deployment that agrees on them; and what the fill reads of a pair, by number.
+        self.pairs: dict[tuple, Pair] = {}
+        self.tokens: dict[tuple, int] = {}
+        self.made = 0       # tokens made
+
+    def pair(self, package: Package, exposed: Exposed, running: VersionKey, near: tuple) -> Pair:
+        key = package, exposed, running, near
+        found = self.pairs.get(key)
+        if found is None:
+            if len(self.pairs) > 200000:        # (deployments keep the pairs they hold)
+                self.pairs.clear()
+            found = self.pairs[key] = Pair(package, exposed, running, near)
+        return found
+
+
+class Filled:
+    """What the fill found for one deployment: the upgrades it added to those already planned
+    (`start`), the nodes of search that took, and what they cost in slots. Used again while the
+    pairs the fill reads (`key`) and the rules (`stamp`) are as they were."""
+    __slots__ = ("key", "stamp", "start", "added", "spent", "plain", "shared", "ups", "probes")
+
+    def __init__(self, key: tuple, stamp: int, start: dict, added: dict[Package, VersionKey],
+                 spent: int, ups: dict[tuple[str, Package], Upgrade],
+                 probes: list[tuple[Package, int, int]]):
+        self.key, self.stamp, self.start, self.added, self.spent = key, stamp, start, added, spent
+        self.ups, self.probes = ups, probes
+        self.plain = sum(not shares_slots(package) for package in added)
+        self.shared = frozenset((package, version) for package, version in added.items()
+                                if shares_slots(package))
 
 
 class Offer:
@@ -649,6 +786,7 @@ def _plan(inp: PlanInput, memo: Memo) -> list[Upgrade]:
     if rules.sync(inp.releases, inp.requirements):
         memo.stamp += 1
     catalogs = _catalogs(inp, memo)
+    memo.tick = tick = memo.tick + 1
     fleets: dict[str, Fleet] = {}
     # Everything the plan is made from. Packages and their weights: the stamp and each ranking.
     # Deployments: those that may be upgraded today, with their weekday factor or, unexposed, as
@@ -664,9 +802,9 @@ def _plan(inp: PlanInput, memo: Memo) -> list[Upgrade]:
         fleet = memo.fleet.get(deployment_id)
         if fleet is None or not fleet.made_from(deployment, exposures):
             fleet = memo.fleet[deployment_id] = Fleet(deployment, exposures, inp.advisories, fleet,
-                                                      rules)
+                                                      memo)
         if fleet.stamp != memo.stamp or not fleet.since <= day < fleet.until:
-            fleet.refresh(catalogs, day, memo.stamp, rules)
+            fleet.refresh(catalogs, day, memo.stamp, memo, tick)
         fleets[deployment_id] = fleet
         inputs.append(fleet.ranking)
         inputs.append(fleet.factor[weekday])
@@ -1055,7 +1193,7 @@ def _settle(inp: PlanInput, memo: Memo, draft: Draft) -> None:
     chosen first, upgrades of a deployment until what is left of them is allowed."""
     rules = memo.rules
     for deployment_id, moved in sorted(draft.moves.items()):
-        if len(moved) < 2 or not any(q in moved for p in moved for q in rules.near(p)):
+        if len(moved) < 2:
             continue
         running = inp.deployments[deployment_id].packages
         key = tuple(moved.items())
@@ -1069,7 +1207,8 @@ def _settle(inp: PlanInput, memo: Memo, draft: Draft) -> None:
             # Which upgrades go depends on the deployment, the rules and its moves, so another
             # plan with the same moves drops the same ones.
             drops, left = [], dict(moved)
-            if rules.violates(running, left):
+            if any(q in moved for p in moved for q in rules.near(p)) and rules.violates(
+                    running, left):
                 # Its upgrades in the plan are in the order of its moves.
                 for package, _ in reversed(key):
                     del left[package]
@@ -1170,12 +1309,14 @@ def _fill(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) ->
     costs no slot: a deployment that runs the same package as a bundle's takers rides along with
     them, if that closes weight (`_worth`), within a search budget of its own (RIDE_NODES)."""
     full = draft.used >= inp.slots
+    if not full and _fill_free(inp, memo, fleets, draft):
+        return
     waiting = []
     for deployment_id, fleet in fleets.items():
         moved = draft.moves.get(deployment_id)
-        rows = fleet.fill_rows(deployment_id)
+        rows = fleet.fill_rows(deployment_id, full)
         if full:
-            rows = [row for row in rows if row[1].catalog.shared and row[0][2] in draft.releases]
+            rows = [row for row in rows if row[0][2] in draft.releases]
         waiting += [row for row in rows if row[0][2] not in moved] if moved else rows
     waiting.sort(key=itemgetter(0))
     nodes, ride = [NODES], [RIDE_NODES]     # the search budgets: for rule 4, and for riders
@@ -1228,6 +1369,174 @@ def _fill(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) ->
         if not progress:
             return
         waiting = later
+
+
+def _fill_free(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) -> bool:
+    """The fill when the slots are no object: every pair that some set closes gets one, each
+    deployment's on its own (what it takes of other deployments' releases bought makes no
+    difference while every slot is paid for). So what one deployment gets is kept, and used again
+    while its pairs, the upgrades already planned for it and the rules are as they were. False,
+    with the plan untouched, if the slots would not do or the search ran out of nodes: `_fill`
+    then weighs the sets against the slots left."""
+    rules = memo.rules
+    room = inp.slots - draft.used
+    nodes = [NODES]
+    found, plain, fresh, probes = [], 0, set(), False
+    bought = draft.releases
+    ordered = [deployment_id for deployment_id in sorted(fleets) if fleets[deployment_id].closing]
+    # Where the slots are the limit the fill is not free: not worth going on once the first
+    # deployments say that what all want is more than twice what is left.
+    sample = max(FREE_SAMPLE, len(ordered) // 16)
+    for seen, deployment_id in enumerate(ordered, 1):
+        fleet = fleets[deployment_id]
+        moved = draft.moves.get(deployment_id)
+        entry = fleet.filled
+        key = fleet.group(rules)[1]
+        if (entry is None or entry.stamp != rules.stamp or entry.key != key
+                or entry.start != (moved or {})):
+            before = nodes[0]
+            looked = []
+            added = _fill_fleet(memo, fleet, moved, nodes, looked)
+            if added is None:
+                return False
+            ups = {(deployment_id, package): draft.record(deployment_id, package, version)
+                   for package, version in added.items()}
+            entry = fleet.filled = Filled(key, rules.stamp, dict(moved) if moved else {},
+                                          added, before - nodes[0], ups, looked)
+        else:
+            nodes[0] -= entry.spent
+            if nodes[0] < 0:
+                return False
+        if not entry.added:
+            continue
+        found.append((deployment_id, entry))
+        plain += entry.plain
+        for package, version in entry.shared:
+            if version not in bought.get(package, ()):
+                fresh.add((package, version))
+        probes = probes or bool(entry.probes)
+        # (Strictly fewer than are left: with none left, `_fill` would let only what costs no slot
+        # and gains ride along.)
+        if plain + len(fresh) >= room or (
+                seen >= sample and (plain + len(fresh)) * len(ordered) > 2 * room * seen):
+            return False
+    if probes and _bought_instead(rules, bought, fresh, found):
+        STATS["instead"] += 1
+        return False
+    for deployment_id, entry in found:
+        moves = draft.moves.get(deployment_id)
+        if moves is None:
+            draft.moves[deployment_id] = dict(entry.added)
+        else:
+            moves.update(entry.added)
+        draft.upgrades.update(entry.ups)
+        draft.used += entry.plain
+        for package, version in entry.shared:
+            versions = bought.setdefault(package, {})
+            if version not in versions:
+                draft.used += 1
+                draft.shared += 1
+                versions[version] = 0
+            versions[version] += 1
+    STATS["free"] += 1
+    return True
+
+
+def _bought_instead(rules: Rules, bought: Mapping, fresh: set, found: list) -> bool:
+    """Whether `_fill` would take, for a deployment that moves a shared package alone, a release
+    the plan buys that is not the newest one allowed: `_close` prefers a release bought already,
+    one of those the fill buys by the time it comes to the pair, so the plan can differ from the
+    one that takes the newest. True if any release other than the one taken, in the stretch that
+    closes, is bought by the plan: the fill of the slots then makes it."""
+    have: dict[Package, int] = {}
+    for _, entry in found:
+        for package, _, _ in entry.probes:
+            if package not in have:
+                index = rules.info(package).index
+                mask = 0
+                for version in bought.get(package, ()):
+                    mask |= 1 << index[version]
+                have[package] = mask
+    for package, version in fresh:
+        if package in have:
+            have[package] |= 1 << rules.info(package).index[version]
+    for _, entry in found:
+        for package, mask, at in entry.probes:
+            if mask & have[package] & ~(1 << at):
+                return True
+    return False
+
+
+def _fill_fleet(memo: Memo, fleet: Fleet, moved: Mapping | None, nodes: list[int],
+                looked: list) -> dict[Package, VersionKey] | None:
+    """The upgrades a deployment gets in the fill when the slots are no object: its pairs that
+    some set closes, the most to gain first, each by the set found with what the deployment moves
+    so far; a pair that has none is looked at again only when something moved that its set could
+    depend on (see `_fill`). None if the search ran out of nodes."""
+    rules = memo.rules
+    running = fleet.deployment.packages
+    moves = dict(moved) if moved else {}
+    added: dict[Package, VersionKey] = {}
+    failed: dict[Package, tuple[int, int]] = {}     # package -> (moves, of them tied to it)
+    waiting = [pair for pair in fleet.group(rules)[0] if pair.package not in moves]
+    while waiting:
+        later, progress = [], False
+        for pair in waiting:
+            package = pair.package
+            if package in moves:
+                continue
+            tried = failed.get(package)
+            count = len(moves)
+            if tried is not None:
+                if tried[0] == count:
+                    later.append(pair)
+                    continue
+                tied = len(moves.keys() & fleet.tie(rules, package)[0])
+                if tried[1] == tied:       # what moved is not tied to this pair
+                    failed[package] = count, tied
+                    later.append(pair)
+                    continue
+            found = _close_free(memo, fleet, running, moves, package, pair, nodes, looked)
+            if found is None:
+                if nodes[0] < 0:
+                    return None
+                failed[package] = count, (len(moves.keys() & fleet.tie(rules, package)[0])
+                                          if moves else 0)
+                later.append(pair)
+                continue
+            for q in sorted(found):
+                moves[q] = added[q] = found[q]
+            progress = True
+        if not progress:
+            break
+        waiting = later
+    return added
+
+
+def _close_free(memo: Memo, fleet: Fleet, running: Mapping, moved: Mapping, package: Package,
+                pair: Pair, nodes: list[int], looked: list
+                ) -> dict[Package, VersionKey] | None:
+    """The set of upgrades of the deployment, that rule 3 lets join its moves and that closes an
+    exposure of `package`, by the most valuable stretch of releases that has one. `looked` gets
+    (package, releases allowed in the stretch, the newest) when a shared package is moved alone."""
+    rules, catalog = memo.rules, pair.catalog
+    masks = catalog.stretches()
+    alone = not moved or not any(q in moved for q in rules.near(package))
+    for mark in pair.scores.closing()[1]:
+        if alone:
+            found = pair.allowed & masks[mark]
+            if found:
+                at = found.bit_length() - 1
+                if catalog.shared:
+                    looked.append((package, found, at))
+                return {package: catalog.releases[at]}
+        solved = _solve(memo, fleet, running, moved, package, masks[mark], nodes)
+        if solved is None:
+            if nodes[0] < 0:
+                return None
+            continue
+        return solved
+    return None
 
 
 def _close(inp: PlanInput, memo: Memo, draft: Draft, fleet: Fleet, deployment_id: str,

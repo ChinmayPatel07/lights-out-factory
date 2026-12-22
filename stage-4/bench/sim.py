@@ -1,11 +1,13 @@
-"""Plays the kickoff checkout's stage 3 world against a planning policy, in process.
+"""Plays the kickoff checkout's stage 4 world against a planning policy, in process.
 
-The quarter generator, the loss arithmetic and the checks of rules 3 and 4 are all world_3's
+The quarter generator, the loss arithmetic and the checks of rules 3 and 4 are all world_4's
 (imported from the checkout, never copied). Only the HTTP service is stood in for: the policy is
 handed a PlanInput built from exactly what the world has told the service, with version keys from
-the service's own `versions.key`, and a release's requirements as the service keeps them. The
-parts of a PlanInput that did not change since the last plan are the same objects, as in the
-service, so a planner's Memo sees what it would see there.
+the service's own `versions.key`, and a release's requirements as the service keeps them. What
+stage 4 adds to it: an exposure accepted on the plan's day is left out of `exposures` (rule 4
+does not count it and it weighs 0), an advisory has the ranges and severity of its last
+amendment, a withdrawn one is left out, an exposure's `opened_day` is the service's (a late scan
+can make it earlier) and its `fix_by` follows today's severity.
 """
 
 import functools
@@ -38,9 +40,10 @@ def _load(name):
 world_1 = _load("world_1")              # each world imports the one before it by name
 world_2 = _load("world_2")
 world_3 = _load("world_3")
+world_4 = _load("world_4")
 _key = functools.lru_cache(maxsize=None)(versions.key)
 
-PROFILES = world_3.PROFILES
+PROFILES = world_4.PROFILES
 
 
 class _NoService:
@@ -48,14 +51,15 @@ class _NoService:
         pass
 
 
-class SimWorld(world_3.World):
-    """world_3's World with the service replaced by a call to `policy(PlanInput)`."""
+class SimWorld(world_4.World):
+    """world_4's World with the service replaced by a call to `policy(PlanInput)`."""
 
     def __init__(self, quarter, policy):
         self.policy = policy
         self.slowest = 0.0
         self.times = []
         self.upgrades = self.slots_used = self.slots_given = 0
+        self.carried_out = 0    # of the planned upgrades, those the team carried out
         self.inside = {}        # memo of covered(): the simulator's hottest call
         self._deployments = {}  # id -> (stamp, Deployment)
         self._releases = {}     # package -> (stamp, installable keys)
@@ -72,6 +76,11 @@ class SimWorld(world_3.World):
 
     def step(self):
         return world_1.World.step(self)      # the reads of the past are not what is measured
+
+    def carried(self, upgrade):
+        done = super().carried(upgrade)
+        self.carried_out += done
+        return done
 
     def send(self, path, token, body, *expected):
         self.accepted = max(self.accepted, body["day"])
@@ -137,21 +146,25 @@ class SimWorld(world_3.World):
             requirements[package] = found[1]
         advisories = {}
         for advisory_id, row in self.advisories.items():
+            if advisory_id in self.gone:
+                continue
             ecosystem = row["ecosystem"]
             found = self._advisories.get(advisory_id)
-            if found is None or found.exploited_day != row["exploited_day"]:
+            if (found is None or found[0].exploited_day != row["exploited_day"]
+                    or found[0].severity != row["severity"] or found[1] is not row["ranges"]):
                 ranges = tuple(Range(*(None if r[name] is None else _key(ecosystem, r[name])
                                        for name in ("introduced", "fixed")))
                                for r in row["ranges"])
-                found = self._advisories[advisory_id] = Advisory(
+                found = self._advisories[advisory_id] = (Advisory(
                     advisory_id, (ecosystem, row["package"]), ranges, row["severity"],
-                    row["likelihood"], row["day"], row["exploited_day"])
-            advisories[advisory_id] = found
-        exposures = {
-            d: tuple(Exposure(d, a, e["opened_day"],
-                              world_1.fix_by(e["opened_day"], self.advisories[a]["severity"]))
-                     for a, e in held.items())
-            for d, held in self.open.items() if held}
+                    row["likelihood"], row["day"], row["exploited_day"]), row["ranges"])
+            advisories[advisory_id] = found[0]
+        exposures = {}
+        for d, live in self.live.items():
+            held = tuple(Exposure(d, a, e["opened_day"], self.due(a, e["opened_day"], day))
+                         for a, e in live["held"].items() if self.until(d, a, day) is None)
+            if held:
+                exposures[d] = held
         frozen = frozenset(d for d, spans in self.frozen.items()
                            if any(start <= day <= until for start, until in spans))
         return PlanInput(day, slots, MappingProxyType(deployments),
@@ -162,13 +175,13 @@ class SimWorld(world_3.World):
 def sizes(profile):
     return {
         "default": {},                      # 200 deployments, 60 packages, 400 advisories, 90 days
-        "largest": world_3.largest(profile),    # 300 deployments, up to 100 packages, 180 days
+        "largest": world_4.largest(profile),    # 300 deployments, up to 100 packages, 180 days
     }
 
 
 def play(policy, seed, size="default", profile="standard"):
     """One quarter: (loss, slowest plan in seconds, upgrades planned, share of slots used)."""
-    world = SimWorld(world_3.make_quarter(seed, profile=profile, **sizes(profile)[size]), policy)
+    world = SimWorld(world_4.make_quarter(seed, profile=profile, **sizes(profile)[size]), policy)
     world.play()
     return (world.result.loss, world.slowest, world.upgrades,
             world.slots_used / max(1, world.slots_given))

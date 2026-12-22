@@ -4,7 +4,8 @@ densest fleet at full volume, which no budget of search may cut short.
 
 Every plan is checked against the rules (rule 4 by exhausting every set of one deployment's
 upgrades), against itself with its input shuffled, and, on states that change one thing at a
-time, against a plan made with a cold Memo.
+time, against a plan made with a cold Memo. Stage 4's events (an amended advisory, a withdrawn
+one, a flag dated back, a late scan, an acceptance) are among the things a state changes by.
 """
 
 import itertools
@@ -29,9 +30,12 @@ def fix_by(opened, severity):
 class World:
     """A tiny random state that changes one thing at a time."""
 
-    def __init__(self, rng, dense=False):
+    def __init__(self, rng, dense=False, stage4=False):
         self.rng = rng
         self.dense = dense
+        self.stage4 = stage4
+        self.serial = 0         # advisory ids are never used again, as in the service
+        self.accepted = {}      # (deployment, advisory) -> the last day it is accepted
         self.day = rng.randrange(0, 20)
         ecosystems = rng.sample(["plain", "wren", "heron", "crane"], rng.randint(1, 3))
         self.packages = []
@@ -83,7 +87,8 @@ class World:
             if low and high and low >= high:
                 low, high = high, (high[0] + 1,) if low == high else low
             ranges.append(Range(low, high))
-        advisory_id = f"A{len(self.advisories)}"
+        advisory_id = f"A{self.serial}"
+        self.serial += 1
         exploited = self.day if rng.random() < 0.2 else None
         self.advisories[advisory_id] = Advisory(
             advisory_id, rng.choice(self.packages), tuple(ranges), rng.randint(0, 100),
@@ -91,28 +96,68 @@ class World:
         for deployment_id in self.deployments:
             self.reconsider(deployment_id)
 
-    def scan(self, deployment_id):
+    def scan(self, deployment_id, late=False):
         rng = self.rng
         self.deployments[deployment_id][2] = {
             p: (rng.randrange(rng.choice((3, 6, 12))),)
             for p in rng.sample(self.packages, rng.randint(max(1, len(self.packages) // 2),
                                                            len(self.packages)))}
-        self.reconsider(deployment_id)
+        self.reconsider(deployment_id, late)
 
-    def reconsider(self, deployment_id):
+    def reconsider(self, deployment_id, late=False):
+        """The deployment's exposures after a scan or an amendment; a late report opens them days
+        ago."""
         running = self.deployments[deployment_id][2]
         for advisory_id, advisory in self.advisories.items():
             key = deployment_id, advisory_id
             holds = advisory.package in running and advisory.affects(running[advisory.package])
             if holds and key not in self.exposures:
-                self.exposures[key] = self.day
+                self.exposures[key] = self.day - self.rng.randint(0, 14) if late else self.day
             elif not holds:
                 self.exposures.pop(key, None)
+                self.accepted.pop(key, None)
+
+    def some_ranges(self):
+        rng = self.rng
+        ranges = []
+        for _ in range(rng.choice((1, 1, 2))):
+            low, high = self.bound(), self.bound()
+            if low and high and low >= high:
+                low, high = high, (high[0] + 1,) if low == high else low
+            ranges.append(Range(low, high))
+        return tuple(ranges)
+
+    def event(self, kind):
+        """What stage 4 adds: the service's plan input is the day's view of these."""
+        rng = self.rng
+        advisory_id = rng.choice(sorted(self.advisories)) if self.advisories else None
+        if kind == 13 and advisory_id:      # amended: other ranges, other severity
+            old = self.advisories[advisory_id]
+            ranges = self.some_ranges() if rng.random() < 0.6 else old.ranges
+            severity = rng.randint(0, 100) if rng.random() < 0.6 else old.severity
+            self.advisories[advisory_id] = replace(old, ranges=ranges, severity=severity)
+            for deployment_id in self.deployments:
+                self.reconsider(deployment_id, late=rng.random() < 0.3)
+        elif kind == 14 and advisory_id:    # withdrawn: it and its exposures leave the input
+            del self.advisories[advisory_id]
+            for key in [key for key in self.exposures if key[1] == advisory_id]:
+                del self.exposures[key]
+                self.accepted.pop(key, None)
+        elif kind == 15 and advisory_id:    # flagged, dated some days back
+            if self.advisories[advisory_id].exploited_day is None:
+                self.advisories[advisory_id] = replace(
+                    self.advisories[advisory_id], exploited_day=self.day - rng.randint(0, 10))
+        elif kind == 16:                    # a scan that arrives late: exposures opened days ago
+            self.scan(rng.choice(sorted(self.deployments)), late=True)
+        elif kind == 17 and self.exposures:     # accepted for a while: left out of the input
+            self.accepted[rng.choice(sorted(self.exposures))] = self.day + rng.randint(0, 30)
 
     def change(self):
         rng = self.rng
-        kind = rng.randrange(13)
-        if kind == 0:
+        kind = rng.randrange(18 if self.stage4 else 13)
+        if kind >= 13 and self.stage4:
+            self.event(kind)
+        elif kind == 0:
             package = rng.choice(self.packages)
             free = [v for v in range(12) if v not in self.releases[package]]
             if free:
@@ -173,7 +218,8 @@ class World:
         exposures = {}
         for d in ordered(self.deployments):
             held = tuple(Exposure(d, a, opened, fix_by(opened, self.advisories[a].severity))
-                         for (one, a), opened in sorted(self.exposures.items()) if one == d)
+                         for (one, a), opened in sorted(self.exposures.items())
+                         if one == d and self.accepted.get((one, a), -1) < self.day)
             if held:
                 exposures[d] = held
         frozen = frozenset(d for d, spans in self.freezes.items()
@@ -290,6 +336,90 @@ def test_a_warm_memo_plans_what_a_cold_one_does_when_the_deployments_are_the_sam
         assert warm == planner.plan(inp), f"step {step}"
         check(inp, warm)
     assert planner.STATS["along_kept"] > kept, "no deployment was read from the memo"
+
+
+def test_a_warm_memo_plans_what_a_cold_one_does_through_the_events_of_stage_4():
+    """An amended advisory, a withdrawn one (its exposures leave with it), a flag dated back, a
+    scan that arrives late (exposures opened days ago) and an exposure accepted for a while (left
+    out of the input) change the state like the rest: what the memo kept is read again, or not,
+    exactly as a plan from nothing would."""
+    rng = random.Random(41)
+    memo, world = planner.Memo(), World(random.Random(3), stage4=True)
+    for step in range(700):
+        if step % 100 == 0:
+            world = World(random.Random(rng.getrandbits(64)), dense=step % 200 == 0, stage4=True)
+            memo = planner.Memo()
+        world.change()
+        inp = world.input(rng.choice((1, 2, 3, 8, 1000)), reuse=True)
+        if rng.random() < 0.25:     # a plan for another day than the state's: before it, or after
+            inp = replace(inp, day=max(0, inp.day + rng.choice((-9, -4, -1, 1, 3))))
+        warm = planner.plan(inp, memo)
+        assert warm == planner.plan(inp), f"step {step}"
+        check(inp, warm)
+        shuffled = replace(world.input(inp.slots, random.Random(step)), day=inp.day)
+        assert planner.plan(shuffled) == warm, "input order"
+
+
+def same_upgrades(a, b):
+    """The same upgrades, in whatever order (the spec does not fix the order of the list)."""
+    key = lambda u: (u.deployment_id, u.package)  # noqa: E731
+    return sorted(a, key=key) == sorted(b, key=key)
+
+
+def test_the_short_way_of_the_fill_makes_the_plans_the_fill_of_the_slots_makes(monkeypatch):
+    """With slots to spare the fill takes a short way (`_fill_free`); it must make the plan the
+    fill that weighs every set against the slots left makes: the same upgrades of the same
+    releases, on random states and, with the memo warm and the deployments the same objects, on
+    states that change one thing at a time. The pairs it reads come in that fill's order too."""
+    rng = random.Random(41)
+    free = planner.STATS["free"]
+    never = lambda *args: False  # noqa: E731
+    for case in range(200):
+        world = World(random.Random(rng.getrandbits(64)), dense=case % 2 == 0)
+        inp = world.input(rng.choice((3, 8, 40, 1000)))
+        got = planner.plan(inp)
+        with monkeypatch.context() as patch:
+            patch.setattr(planner, "_fill_free", never)
+            want = planner.plan(inp)
+        assert same_upgrades(got, want), f"case {case}"
+    memo = planner.Memo()
+    for step in range(400):
+        if step % 100 == 0:
+            world, memo = World(random.Random(rng.getrandbits(64)), dense=step % 200 == 0), planner.Memo()
+        world.change()
+        inp = world.input(rng.choice((8, 40, 1000)), reuse=True)
+        got = planner.plan(inp, memo)
+        with monkeypatch.context() as patch:
+            patch.setattr(planner, "_fill_free", never)
+            want = planner.plan(inp)
+        assert same_upgrades(got, want), f"step {step}"
+        for fleet in memo.fleet.values():
+            first = {p: fleet.tie(memo.rules, p)[1][0] for p in fleet.pairs}
+            keys = [(first[pair.package], fleet.criticality * pair.negtop, pair.package)
+                    for pair in fleet.group(memo.rules)[0]]
+            assert keys == sorted(keys), f"step {step}: the pairs are not in the order of the fill"
+            assert sorted(fleet.group(memo.rules)[0], key=id) == sorted(fleet.closing, key=id)
+    assert planner.STATS["free"] > free, "the short way was never taken"
+
+
+def test_a_release_the_plan_buys_already_is_taken_by_a_deployment_that_moves_the_package_alone():
+    """`_fill` gives a deployment that moves a shared package alone, on its own, a release the
+    plan buys already if one closes (it costs no slot), not the newest that does; the short way
+    takes the newest, so it must give way where the two differ: where a release other than the
+    one it took is bought, in the stretch that closes."""
+    package = ("wren", "w")
+    rules = Rules()
+    rules.sync({package: tuple(V(i) for i in range(6))}, {package: {}})
+    at = rules.info(package).index
+    stretch = sum(1 << at[V(i)] for i in (2, 3, 4))         # what closes and is allowed alone
+    entry = type("Entry", (), {"probes": [(package, stretch, at[V(4)])]})()
+    found = [("d0", entry)]
+    assert not planner._bought_instead(rules, {}, set(), found), "nothing is bought"
+    assert planner._bought_instead(rules, {package: {V(3): 2}}, set(), found), "3 is bought"
+    assert planner._bought_instead(rules, {}, {(package, V(2))}, found), "the fill buys 2"
+    assert not planner._bought_instead(rules, {package: {V(4): 1}}, set(), found), "only 4 is bought"
+    assert not planner._bought_instead(rules, {package: {V(1): 1, V(5): 1}}, set(), found), (
+        "bought, but outside the stretch")
 
 
 def test_a_move_is_checked_against_the_rules_without_looking_at_the_others_again():
@@ -550,23 +680,16 @@ def dense_fleet(deployments=300, groups=33, releases=30, day=20, slots=1000):
                      MappingProxyType(requirements))
 
 
-def test_a_dense_fleet_at_full_volume_is_closed_to_the_end():
-    """Rule 4 where the search is hardest: with 1,000 slots, most of them left, every exposure
-    that some rule-3 set of its deployment's upgrades closes is closed. The planner's search has
-    a budget for the whole plan; running out of it left most of such a fleet open."""
-    inp = dense_fleet()
-    stopped = planner.STATS["short"]
-    memo = planner.Memo()
-    got = planner.plan(inp, memo)
-    assert planner.STATS["short"] == stopped, "the search budget ran out"
+def closed_to_the_end(inp, got, rules, left_over=5):
+    """Rule 3 holds, and with the slots the plan leaves no set of one deployment's upgrades that
+    rule 3 allows closes an exposure the plan leaves open (rule 4, by the search itself)."""
     moves = {}
     for u in got:
         moves.setdefault(u.deployment_id, {})[u.package] = u.version
     for d, moved in moves.items():
         assert broken(inp.deployments[d].packages, moved, inp.requirements) is None, d
     left = inp.slots - slots_of(got)
-    assert left > 5, f"{left} slots left of {inp.slots}"
-    rules = memo.rules
+    assert left > left_over, f"{left} slots left of {inp.slots}"
     for d, held in inp.exposures.items():
         running = inp.deployments[d].packages
         for package in {inp.advisories[e.advisory_id].package for e in held}:
@@ -578,5 +701,41 @@ def test_a_dense_fleet_at_full_volume_is_closed_to_the_end():
                                   if inp.advisories[e.advisory_id].package == package))
             assert rules.closing(running, moves.get(d, {}), package, closers, {}, left,
                                  [10 ** 9]) is None, f"{d} could close an exposure of {package}"
+
+
+def test_a_dense_fleet_at_full_volume_is_closed_to_the_end():
+    """Rule 4 where the search is hardest: with 1,000 slots, most of them left, every exposure
+    that some rule-3 set of its deployment's upgrades closes is closed. The planner's search has
+    a budget for the whole plan; running out of it left most of such a fleet open."""
+    inp = dense_fleet()
+    stopped = planner.STATS["short"]
+    memo = planner.Memo()
+    got = planner.plan(inp, memo)
+    assert planner.STATS["short"] == stopped, "the search budget ran out"
+    closed_to_the_end(inp, got, memo.rules)
     tomorrow = replace(inp, day=inp.day + 1)
     assert planner.plan(tomorrow, memo) == planner.plan(tomorrow), "a warm memo plans differently"
+
+
+def test_two_hundred_days_on_one_memo_are_the_plans_of_each_day_alone():
+    """The load the service sees: the same state asked for a plan a day later each time, with an
+    exploit flag now and then. Whatever the memo keeps from one day to the next (what each
+    deployment's fill found, the pairs, the sets) never changes a plan: each is the plan a fresh
+    memo makes for that day, and rules 3 and 4 hold on the days looked at, with room to spare
+    (slots 400) and without (slots 60)."""
+    stopped, free = planner.STATS["short"], planner.STATS["free"]
+    for slots in (400, 60):
+        inp = dense_fleet(deployments=60, groups=12, releases=20, day=10, slots=slots)
+        memo, advisories = planner.Memo(), dict(inp.advisories)
+        for number in range(200):
+            day = inp.day + number
+            if number % 9 == 8:         # an exploit flag
+                target = sorted(advisories)[number * 7 % len(advisories)]
+                advisories[target] = replace(advisories[target], exploited_day=day)
+            today = replace(inp, day=day, advisories=MappingProxyType(dict(advisories)))
+            warm = planner.plan(today, memo)
+            assert warm == planner.plan(today), f"slots {slots}, day {day}"
+            if number % 25 == 0 and slots_of(warm) < slots:
+                closed_to_the_end(today, warm, memo.rules, left_over=0)
+    assert planner.STATS["short"] == stopped, "the search budget ran out"
+    assert planner.STATS["free"] > free, "the short way of the fill was never taken"

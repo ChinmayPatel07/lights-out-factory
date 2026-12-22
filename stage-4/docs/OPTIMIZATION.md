@@ -1,13 +1,208 @@
-# Planner: what it does and what each rule is worth (stage 3)
+# Planner: what it does and what each rule is worth (stage 4)
 
 The planner (`exposure/planner.py`, with `exposure/requires.py` for requirements) picks each day's
 upgrades. The score is the quarter's loss (spec §11): every day's weight of the exposures still
-open once that day's plan is carried out. Lower is better. The number to beat is the stage-3
-starting policy (spec, "A starting policy"), frozen in `bench/baseline.py`: the §14 walk with
+open once that day's plan is carried out. Lower is better. The number to beat is the starting
+policy (spec, "A starting policy"), frozen in `bench/baseline.py`: stage 3's, the §14 walk with
 rule 3 as an allowance, then, when a walk adds nothing, the smallest set of one deployment's
-upgrades that closes some exposure.
+upgrades that closes some exposure; in stage 4 with the exposures accepted on the plan's day left
+off. This file starts with stage 4 (world_4); stage 3's record (world_3) and stage 2's follow it.
 
-## Reproduce
+## Stage 4 (world_4)
+
+### What the planner is given, and why it did not change
+
+The service builds a plan's input for the day it is asked about (`State.plan_input`, builder's
+75cd0f5):
+
+* `exposures` leaves out every exposure an acceptance covers on that day: it weighs 0 and rule 4
+  does not count it, so the planner needs no field for acceptances;
+* `advisories` holds the ranges and severity as they stand, and leaves out a withdrawn advisory,
+  with its exposures (the withdrawal empties its ranges and closes its pairs in the same step);
+* `Exposure.opened_day` and `fix_by` are the service's own: a late scan's earlier opened day and
+  an amended severity's fix-by day arrive as they are;
+* `Advisory.exploited_day` may be earlier than the plan's day (a flag with `since`).
+
+The planner reads exactly that and nothing else, so a plan stays a function of its input (D-35).
+Its memo already read a package afresh when the package's advisories differ by value
+(`Catalog`), and a deployment's pairs when its exposures differ (`Fleet.made_from`), so an
+amended range, a new severity or a late opened day are new inputs, not stale ones. It relies on
+two things the service guarantees: an advisory keeps its package and its id is never used again,
+and a withdrawn advisory's exposures leave the input with it (a pair is looked up by its
+advisory's id). A fuzzer that gave a withdrawn advisory's id to another package raised a
+`KeyError` on the first; the service never does that.
+
+What the world does that the plan cannot see (`world_4.py`): 8% of changes are reported up to 14
+days late, 10% of the upgrades a plan asks for are not carried out, 15% of the exposures that are
+low in severity (under 40) and open for a week are accepted for 30 days, and in the `interrupted`
+profile half the teams cannot carry out upgrades for 4 days in every 12. The loss is judged on
+what happened, not on what the plan asked for.
+
+### Reproduce
+
+    PY=~/starfield-buildathon-2026/.venv/bin/python      # needs the kickoff checkout (KICKOFF=)
+    nice $PY bench/run.py --seeds 1 2 3 4 5 6 7 8                  # standard shared staggered interrupted
+    nice $PY bench/run.py --profile interrupted --seeds 1 2 3 4 5 6 7 8
+    nice $PY bench/run.py --size largest --seeds 1 2 3 4
+    nice $PY bench/run.py --seeds 101 102 103 104 105 106 107 108  # seeds no experiment saw
+    nice $PY bench/timing.py                                       # speed, as in stage 3
+    nice $PY -m pytest tests/optimizer                             # rules 3 and 4, volume, exact cuts
+
+`bench/sim.py` plays world_4's quarters with the planner in place of the service (one memo per
+quarter, as the service keeps one per state): its input is the service's, accepted exposures left
+out, withdrawn advisories gone, `opened_day` and `fix_by` as the world has them. world_4 raises on
+any break of rule 3 or 4; none did. `bench/baseline.py` is stage 3's policy, unchanged: it works
+as it stands because it reads only the exposures it is given.
+
+### Result
+
+World_4, planner v2.4 (this file's revision; its losses equal v2.3's to the unit, see "Exact speed
+cuts"). Seeds 1-8 are the seeds the experiments below ran on; 101-108 no experiment saw.
+"Gap" is the share of the starting policy's loss removed.
+
+| Quarters | Seeds | Starting policy loss | Planner loss | Gap | Worst seed |
+|---|---|---|---|---|---|
+| standard, default (200 deployments, 90 days) | 1-8 | 1,668,441,651 | 673,234,957 | 59.65% | 49.49% |
+| shared, default | 1-8 | 2,427,813,375 | 722,771,963 | 70.23% | 63.34% |
+| staggered, default | 1-8 | 2,312,444,389 | 687,465,905 | 70.27% | 61.90% |
+| interrupted, default | 1-8 | 2,583,601,259 | 860,663,198 | 66.69% | 59.80% |
+| all four, default | 1-8 | 8,992,300,674 | 2,944,136,023 | 67.26% | |
+| standard, default | 101-108 | 2,181,103,372 | 704,327,649 | 67.71% | 56.54% |
+| shared, default | 101-108 | 2,752,219,943 | 673,556,558 | 75.53% | 63.15% |
+| staggered, default | 101-108 | 2,709,720,126 | 683,751,744 | 74.77% | 64.77% |
+| interrupted, default | 101-108 | 2,975,491,763 | 826,593,219 | 72.22% | 59.60% |
+| all four, default | 101-108 | 10,618,535,204 | 2,888,229,170 | 72.80% | |
+| standard, largest (300 deployments, 180 days) | 1-4 | 4,567,319,571 | 1,270,020,135 | 72.19% | 65.95% |
+| shared, largest | 1-4 | 5,250,946,064 | 1,232,076,660 | 76.54% | 71.02% |
+| staggered, largest | 1-4 | 5,121,229,002 | 1,194,406,499 | 76.68% | 71.82% |
+| interrupted, largest | 1-4 | 5,485,733,083 | 1,463,772,234 | 73.32% | 67.89% |
+| all four, largest | 1-4 | 20,425,227,720 | 5,160,275,528 | 74.74% | |
+
+The gap on the held-out seeds (72.80%) is larger than on the tuning seeds (67.26%), so the tuning
+did not flatter the planner. Slowest plan in a quarter: 41 ms (default, seeds 1-8), 43 ms
+(held-out) and 77 ms (largest), against 1 s; slots used 94-100% on every seed, by the starting
+policy as well.
+
+### Experiments (stage 4)
+
+| # | Change | Loss, all four profiles, default, seeds 1-8 | Gap | Kept |
+|---|---|---|---|---|
+| 0 | Stage-4 starting policy (stage 3's, accepted exposures left off) | 8,992,300,674 | | baseline |
+| 1 | v2.3 as handed over at 3214bb2 (the planner of stage 3, unchanged) | 2,944,136,023 | 67.26% | yes: items 92, 93 and 99 are met by it, with the input above |
+| 2 | v2.4: the exact speed cuts below (the loss to the unit) | 2,944,136,023 | 67.26% | yes: same plans, faster |
+| 3 | the exposures whose acceptance ends within 3 / 7 days given to the planner as ordinary exposures (the lead's `accepted_until`); standard, default, seeds 1-8 | 673,415,125 / 673,605,281 against 673,234,957 | +0.03% / +0.06% (worse) | no: no gain |
+| 4 | every accepted exposure given as an ordinary exposure (the other extreme: slots spent on what weighs 0 today) | 673,195,842 against 673,234,957 | -0.01% (a single seed moves up to 3% either way) | no: no gain |
+
+**Failures of planned upgrades (`interrupted`; measured, not in this revision).** 30% of the
+upgrades a plan asks for are not carried out in `interrupted` (half the teams blocked 4 days in
+12, and 10% at random), so a slot spent on a blocked team buys nothing that day. Two bounds, with
+the stage-4 planner as it stands (interrupted, default, seeds 1-8, loss 860,663,198), by scratch
+wrappers (not in the repo) that scale each deployment's criticality in the planner's input:
+
+| Variant | Loss | Change | Every seed better |
+|---|---|---|---|
+| The oracle: it leaves out the deployments of the teams that cannot carry out upgrades on the plan's day (not obtainable from the input) | 771,933,474 | -10.31% (-7.7% to -12.9% a seed) | yes |
+| The learner: a team is suspected when, on the latest of the last 4 days on which at least 3 upgrades were planned for it, none of them shows in what its deployments run now; a suspect's deployments weigh 0.1 of the others' | 817,563,885 | -5.01% (-2.8% to -8.5%) | yes |
+| the same, weight 0.3 | 828,529,327 | -3.73% | yes |
+| weight 0.02, window 4 / 3 / 6 days | 826,279,827 / 824,835,104 / 826,279,827 | -3.99% / -4.16% / -3.99% | |
+| weight 0.05, window 4, at least 2 upgrades | 825,702,366 | -4.06% | |
+| the learner (0.1) on `shared`, where nothing is blocked | 719,476,637 (722,771,963 without) | -0.46% (seed 8 +0.51%, seeds 3 and 4 +0.7% and +0.8%) | no: harmless |
+
+The learner needs two more things in `PlanInput`: each deployment's team, and the plans of the
+last 4 days (both are in the service's state); the plan stays a function of the input. It is not
+in this revision: it is a bonus that item 99 does not need, and it goes in as a commit of its own,
+which can be dropped, once the timing on the verifier's shapes is shown to be no worse with it
+(the memo and the cross-day reuse must keep working with it).
+
+### Exact speed cuts (v2.4: every plan the same as v2.3's)
+
+v2.3's slowest plan on the churned fleet and in the ramp days of the bundle shapes was the fill:
+`_fill` buys, one pair at a time in gain order, what rule 4 still asks for, and it must know what
+every earlier pick took of the slots. When the slots are no object (the picks leave more room than
+the pairs left could need), each deployment's closable pairs can be settled on their own, and what
+a deployment got can be kept for the next plan while its pairs, its upgrades and the rules are as
+they were. That is `_fill_free`; it gives way to `_fill` wherever it could make another plan.
+
+* **Gain order within the tied packages.** `_fill` visits pairs in gain order, and packages tied
+  by requirements (one deployment's component) interact, while different components do not. The
+  fleet's closing pairs are sorted by (first package of the tied group, the most to gain, the
+  package), which is `_fill`'s order inside a group; the groups are independent, so their order
+  does not matter.
+* **A strict room.** `_fill_free` runs only if `plain + len(fresh) < room`, so `_fill`'s "riding"
+  (a pair adds no slot because a set already bought its release) cannot apply.
+* **A release the plan buys already.** `_fill`'s close prefers a shared release the plan has
+  bought. `_bought_instead` finds that case (a release other than the chosen one in the stretch
+  has been bought), and `_fill_free` returns False so `_fill` runs (`STATS["instead"]`).
+* **Sampling.** The path is taken after `FREE_SAMPLE = 8` deployments only if the slots look to be
+  no object when extrapolated.
+
+With it: refresh of unchanged fleets takes a fast path (`rules_stamp`), `Catalog.unopened`,
+`Catalog.shape`/`Scores.shape`, `Catalog.reach`, layout tokens, a negative cache in `_settle` and
+shared fill rows keep what does not change from being found again.
+
+Where it was wrong first, and kept out (the record of why the checks are what they are): a first
+free fill that visited the pairs in package order, allowed `plain + fresh <= room` and ignored a
+shared release already bought made another plan than `_fill`: world_3 shared seed 8 lost 133,703
+more, day 11, d092 (lib001, lib005, lib013: 2 upgrades by `_fill`, 1 by it). The identity fuzzer
+(plans equal to the reference as sets of upgrades, which the spec does not order) finds it at once
+(seeds 511 and 512), and `tests/optimizer` has it. The version that was kept groups, orders and
+checks as above. A faster grouping sort was no faster in the refresh (12.2 ms a plan) and was
+dropped.
+
+Planner alone, one core, `bench/timing.py` on the verifier's four bundle shapes, ms (median /
+slowest), v2.3 (3214bb2) then v2.4, run back to back on one quiet machine (the columns are those
+of "Speed" in the stage-3 section below):
+
+| Input | Cold | New day, slowest | After a flag | 50 tight, sum / slowest |
+|---|---|---|---|---|
+| trios | 107.6 / 109.1 then 99.8 / 102.1 | 34.0 then 28.8 | 15.5 / 17.1 then 13.9 / 15.4 | 487 / 90 then 468 / 76 |
+| heron-trios | 153.5 / 158.9 then 144.6 / 147.9 | 41.9 then 32.1 | 22.8 / 25.8 then 8.8 / 14.1 | 613 / 88 then 483 / 81 |
+| knots | 182.3 / 183.6 then 191.8 / 194.9 | 35.2 then 34.1 | 12.8 / 22.6 then 11.7 / 21.9 | 639 / 155 then 630 / 155 |
+| wren-knots | 184.9 / 186.9 then 195.5 / 196.5 | 34.6 then 34.5 | 16.3 / 19.2 then 9.9 / 13.1 | 639 / 138 then 565 / 146 |
+
+The sum of fifty plans in a row (the verifier's cold burst) is smaller on every shape (-21%
+heron-trios, -12% wren-knots, -4% trios, -1% knots); after a flag the plan takes 9-61% less. The
+cold plan is 5-6% slower on `knots` and `wren-knots`; it is made once, at the service's prewarm.
+It pays for what each fleet now keeps for the short way (the tied groups of the pairs it reads)
+and, on `knots`, where the slots bind, for the 18 deployments the short way looks at before it
+gives way to `_fill`. A first version that put the pairs of every deployment in that order made
+`knots` 17% slower (217 against 185 ms): the order is now made only for a deployment the short
+way reads, and one search of a deployment's tied packages serves each package of the group
+(`Fleet.group`, `Fleet.tie`).
+
+The churned fleet (the input of "The churned fleet" below: 300 deployments, 29,252 open
+exposures, 1,000 slots, days 180, 183, ... 327 on one memo), ms: v2.3 sum 2,024, mean 40.5,
+slowest 68.8; v2.4 sum 1,964, mean 39.3, slowest 60.4, the same plans on all 50 days. Slots bind
+there, so the short way hardly touches it; the rest is the micro-cuts (the refresh of fleets whose
+weights did not change, `Catalog.unopened`, `Catalog.reach`, tokens for what the fill reads).
+
+### Checks (stage 4)
+
+* world_4 raised on any break of rule 3 or 4 on every plan of every quarter above (four
+  profiles; seeds 1-8 and 101-108 default, 1-4 largest): none. The losses of v2.4 equal v2.3's to
+  the unit on every one of those quarters (80: 3214bb2's planner played them all).
+* `tests/builder` + `tests/optimizer`: 178 pass on the tree at 08b8b49 with these files (the 15
+  tests of `tests/optimizer`: four new since 3214bb2, for 200 days on one memo, the short way of
+  the fill, the release the plan buys already, and the events of stage 4; builder's
+  `test_server.py` needs a local socket, which this machine does not let a test open, so it was
+  not run here).
+* A scratch fuzzer with stage 4's events (`fuzz4.py`: random worlds with requirements; an amended
+  advisory, a withdrawn one with its exposures, a flag dated back, a late scan, an acceptance (its
+  exposure left out of the input), a plan asked for a day before or after the state's; rule 3 by
+  construction and rule 4 by exhausting every set of one deployment's upgrades; a warm memo equal
+  to a cold one; shuffled input; `violates_with` compared with `violates` on each call):
+  seeds 601 and 602 (400 one-off + 1,200 evolving each) with 3214bb2's planner as the reference,
+  the same upgrades on every plan (as sets: the spec does not order the list); seed 603 (400 +
+  1,500) rules only. `STATS["short"]` 0 in all three. Its first runs reused an advisory id after
+  a withdrawal, for another package, and raised a `KeyError` in the memo (a pair is looked up by
+  its advisory's id): the service never does that, and the fuzzer no longer does.
+* The 50 churned plans: the same on every day as 3214bb2's.
+
+## Reproduce (stage 3, world_3)
+
+The sections from here to the end are stage 3's and stage 2's, measured with world_3 by
+`stage-3/bench/sim.py` (3214bb2); run the commands below from `stage-3/`. `bench/sim.py` of this
+tree plays world_4.
 
     PY=~/starfield-buildathon-2026/.venv/bin/python      # needs the kickoff checkout (KICKOFF=)
     nice $PY bench/run.py --seeds 1 2 3 4 5 6 7 8                       # all three profiles
@@ -23,7 +218,7 @@ service keeps one per state. world_3 raises on any break of rule 3 or 4, and non
 
 "Gap" is the share of the starting policy's loss removed: `(baseline - ours) / baseline`.
 
-## Result
+## Result (stage 3, world_3)
 
 v2.2 (the revision of this file). Seeds 1-8 (and 1-4 for the largest quarters) are the tuning
 seeds: every experiment below ran on them. v1.1 is 53c4a79, the planner of the first stage-3
@@ -106,7 +301,7 @@ A second, older defect came out of fuzzing: `_sets` ordered ties between deploym
 order of the input. It goes by id now (test: a tie between deployments does not depend on the
 input order).
 
-## Experiments
+## Experiments (stage 3, world_3)
 
 One change at a time against the kept planner, over seeds 1-8 and the three profiles (losses
 are the sum over the eight seeds); kept only if the total improved and no run broke a rule or
@@ -341,7 +536,7 @@ Stage 1's experiments (`stage-1/docs/OPTIMIZATION.md`, world_1) chose the plain 
 weight, newest of equals, ranked by that total), the 7-day lookahead, the window wait, and
 counting newly opened exposures.
 
-## Checks
+## Checks (stage 3 and earlier)
 
 * world_3 raised on any break of rule 3 or 4 on every plan of every quarter above (seeds 1-8,
   largest 1-4, held-out 101-108): none.
