@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/chinmaysmac/band-work",
+  "sessions": 10,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 4732,
+      "cache_write": 11260196,
+      "cache_read": 421095387,
+      "output": 3128824,
+      "first": "2026-12-21T01:20:42.862Z",
+      "last": "2026-12-22T15:37:41.641Z",
+      "sessions": 9
+    },
+    "claude-opus-5-5": {
+      "input": 1288,
+      "cache_write": 2329186,
+      "cache_read": 108046566,
+      "output": 529615,
+      "first": "2026-12-21T03:29:53.331Z",
+      "last": "2026-12-22T15:36:30.549Z",
+      "sessions": 1
+    }
+  }
+}
