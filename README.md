@@ -37,3 +37,5 @@ Follow `stage-N/RUN.md`. Each stage folder is a complete service on its own.
 ## Team
 
 Chinmay Patel
+
+Deck: [](docs/deck.pdf). Factory X-ray: [](docs/xray.html). Room log: . Token usage: .
