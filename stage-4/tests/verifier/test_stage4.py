@@ -601,3 +601,22 @@ def test_json_stays_json_for_the_new_paths(api):
                 (path, raw, r)
         r = api.call("GET", path, token=OPS)
         assert r.status in (404, 405) and r.body and "error" in r.body, (path, r)
+
+
+def test_two_late_scans_the_later_one_closing_what_the_earlier_opened(api):
+    """Found by the fuzz on 14802e1: both scans are behind the highest day; the one of day 7
+    opens an exposure that the one of day 8 closes; /summary?as_of=8 still counted it while
+    /exposures?as_of=8 did not."""
+    start(api)
+    ok(api.advisory("A1", "p", [(None, "2.0.0")], 70, 0, 5), 201)
+    ok(api.release("q", "1.0.0", 5), 201)
+    ok(api.amend("A1", 6, ranges=[(None, "1.5.0"), (None, None)]))
+    ok(api.plan(9, 5), 201)                                  # the highest accepted day is 9
+    ok(api.scan("d1", {"q": "1.0.0"}, 8))                    # late: nothing the advisory covers
+    ok(api.scan("d1", {"p": "1.0.0"}, 7))                    # later still, dated earlier
+    for as_of, rows in ((6, 0), (7, 1), (8, 0), (9, 0)):
+        assert len(api.exposures(as_of=as_of)) == rows, as_of
+        got = ok(api.get(f"/summary?as_of={as_of}"))
+        assert got["open_exposures"] == rows, (as_of, got)
+        assert got["risk"] == rows * 3 * 70, (as_of, got)
+    assert api.summary()["open_exposures"] == 0

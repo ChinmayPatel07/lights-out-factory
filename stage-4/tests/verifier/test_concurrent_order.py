@@ -11,13 +11,22 @@ import pytest
 
 from test_stage3 import Twin
 from v_oracle import key_of
+from v_oracle4 import Oracle4
+
+
+class Twin4(Twin):
+    """The same, with the stage-4 model."""
+
+    def __init__(self, api, deployments, mode="both"):
+        super().__init__(api, deployments, mode)
+        self.o = Oracle4(deployments)
 
 
 def state(box, seed):
     """A small fleet with requirements, advisories not yet exploited, and unspent days."""
     rng = random.Random(seed)
     n = rng.randrange(3, 7)
-    t = Twin(box.api, [(f"d{i}", "t1", rng.randrange(1, 6), rng.sample(range(7), rng.choice((5, 7, 7))))
+    t = Twin4(box.api, [(f"d{i}", "t1", rng.randrange(1, 6), rng.sample(range(7), rng.choice((5, 7, 7))))
                        for i in range(1, n + 1)], "both")
     ecos = rng.choice((["plain"], ["wren"], ["plain", "wren"]))
     packages = [f"{rng.choice(ecos)}/{x}" for x in "abcde"[:rng.randrange(3, 6)]]
