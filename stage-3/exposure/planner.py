@@ -38,7 +38,10 @@ deployment (which rule 3 lets join the plan) would close gets such a set, found 
 a set found before is kept with the nodes it took, so a plan made from a warm Memo spends what a
 cold one does. The budget is not meant to run out (the verifier's densest shapes, 300
 deployments of 30 packages in bundles, spend up to 11,000 of the 30,000); if it does, the fill
-stops, rule 4 is no longer guaranteed, and `STATS["short"]` counts it.
+stops, rule 4 is no longer guaranteed, and `STATS["short"]` counts it. With every slot taken rule 4
+asks nothing, yet the same pass still adds what costs no slot: a deployment that runs a package
+whose release a bundle buys already takes it too, where that closes weight. That search has a
+budget of its own (RIDE_NODES), spent on the pairs with the most to gain first.
 
 docs/OPTIMIZATION.md records what each rule is worth.
 
@@ -54,6 +57,7 @@ import gc
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from heapq import heapify, heappop, heappush, heapreplace, merge
+from itertools import repeat
 from operator import itemgetter, mul
 
 from .model import (Advisory, Deployment, Exposure, Package, PlanInput, Upgrade, shares_slots)
@@ -67,6 +71,7 @@ WAIT_BONUS = 10     # each further day until the next window adds 1/WAIT_BONUS t
 CLEARS_ALL = 2      # rank factor of an upgrade that leaves the pair with no exposure
 NEVER = 1 << 62     # a day that does not come
 NODES = 30000       # search nodes one plan may spend on sets of upgrades (rule 4)
+RIDE_NODES = 1000   # and, once every slot is taken, on sets that cost no slot
 NO_LIMIT = 1 << 30  # slots, for a search that does not look at them
 SCALE = 720720      # value per slot of a set is value * SCALE // slots
 BLOCKED = 8         # a deployment's pairs that only a set can close, looked at each plan
@@ -397,19 +402,23 @@ class Fleet:
     def refresh(self, catalogs: dict[Package, Catalog], day: int, stamp: int,
                 rules: Rules) -> None:
         """Score the pairs whose package has changed, or whose weights have by `day`."""
-        found = [catalogs.get(package) for package in self.pairs]
-        epochs = [rules.epoch.get(package, 0) for package in self.pairs]
+        found = list(map(catalogs.get, self.pairs))
+        epochs = list(map(rules.epoch.get, self.pairs, repeat(0)))
         changed = found != self.catalogs
         since, until = 0, NEVER
         packages = self.deployment.packages
         for (package, pair), catalog, epoch in zip(self.pairs.items(), found, epochs):
             if catalog is None:     # nothing of the package is installable
                 continue
+            scores = pair.scores
             if (pair.catalog is not catalog or epoch != pair.epoch
-                    or not pair.scores.since <= day < pair.scores.until):
+                    or not scores.since <= day < scores.until):
                 changed = pair.evaluate(catalog, day, rules, package, packages) or changed
-            since = max(since, pair.scores.since)
-            until = min(until, pair.scores.until)
+                scores = pair.scores
+            if scores.since > since:
+                since = scores.since
+            if scores.until < until:
+                until = scores.until
         self.since, self.until, self.stamp = since, until, stamp
         if changed:
             self.catalogs, self.ranking = found, object()
@@ -547,8 +556,16 @@ class Draft:
         return found
 
     def add(self, deployment_id: str, package: Package, version: VersionKey) -> None:
-        self.upgrades[deployment_id, package] = self.record(deployment_id, package, version)
-        self.moves.setdefault(deployment_id, {})[package] = version
+        key = deployment_id, package
+        found = self.memo.upgrades.get(key)
+        if found is None or found.version != version:
+            found = self.memo.upgrades[key] = Upgrade(deployment_id, package, version)
+        self.upgrades[key] = found
+        moves = self.moves.get(deployment_id)
+        if moves is None:
+            self.moves[deployment_id] = {package: version}
+        else:
+            moves[package] = version
         if shares_slots(package):
             versions = self.releases.setdefault(package, {})
             if version not in versions:
@@ -708,8 +725,7 @@ def _draft(inp: PlanInput, memo: Memo, catalogs: dict[Package, Catalog],
                 draft.add_group(package, version, group)
     _settle(inp, memo, draft)
     _bring_along(inp, memo, draft)
-    if draft.used < inp.slots:
-        _fill(inp, memo, fleets, draft)
+    _fill(inp, memo, fleets, draft)
     return list(draft.upgrades.values())
 
 
@@ -1083,25 +1099,33 @@ def _fill(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) ->
     first (the greedy took all that gained, so the sets are the least harmful ones). A pair that
     has none is looked at again only when something moved that its set could depend on: another
     package of its deployment tied to it, or, if it was left for what it would take, a release
-    bought."""
+    bought.
+
+    With every slot taken rule 4 asks nothing more, but a set whose releases the plan buys already
+    costs no slot: a deployment that runs the same package as a bundle's takers rides along with
+    them, if that closes weight (`_worth`), within a search budget of its own (RIDE_NODES)."""
+    full = draft.used >= inp.slots
     waiting = []
     for deployment_id, fleet in fleets.items():
         moved = draft.moves.get(deployment_id)
         rows = fleet.fill_rows(deployment_id)
+        if full:
+            rows = [row for row in rows if row[1].catalog.shared and row[0][2] in draft.releases]
         waiting += [row for row in rows if row[0][2] not in moved] if moved else rows
     waiting.sort(key=itemgetter(0))
-    nodes = [NODES]
+    nodes, ride = [NODES], [RIDE_NODES]     # the search budgets: for rule 4, and for riders
     rules = memo.rules
     failed: dict[tuple[str, Package], tuple] = {}   # (moves of the deployment, of the tied, shared)
-    while waiting and draft.used < inp.slots:
+    weekday = inp.day % 7
+    while waiting:
         later, progress = [], False
         for row in waiting:
-            if draft.used >= inp.slots:
-                break
             (_, deployment_id, package), pair = row
             moved = draft.moves.get(deployment_id)
             if moved and package in moved:
                 continue
+            if draft.used >= inp.slots and not (pair.catalog.shared and package in draft.releases):
+                continue        # no slot left, and no release bought that this could move to
             key = deployment_id, package
             tried = failed.get(key)
             count = len(moved) if moved else 0
@@ -1115,12 +1139,21 @@ def _fill(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], draft: Draft) ->
                     later.append(row)
                     continue
             fleet = fleets[deployment_id]
-            found, costly = _close(inp, memo, draft, fleet, deployment_id, package, pair, nodes)
+            riding = draft.used >= inp.slots
+            budget = ride if riding else nodes
+            found, costly = _close(inp, memo, draft, fleet, deployment_id, package, pair, budget)
+            if found is not None and riding:
+                # No slot left: only what costs none (the search allows nothing else), and only
+                # if it gains.
+                weight = fleet.criticality * fleet.factor[weekday]
+                if _worth(rules, draft.catalogs, fleet, found, inp.day, weight) <= 0:
+                    found, costly = None, False
             if found is None:
                 tied = len(moved.keys() & fleet.tie(rules, package)[0]) if moved else 0
                 failed[key] = count, tied, draft.shared if costly else -1
-                if nodes[0] < 0:
-                    STATS["short"] += 1
+                if budget[0] < 0:
+                    if not riding:
+                        STATS["short"] += 1
                     return
                 later.append(row)
                 continue
@@ -1163,8 +1196,8 @@ def _close(inp: PlanInput, memo: Memo, draft: Draft, fleet: Fleet, deployment_id
             if nodes[0] < 0:
                 return None, costly
             continue
-        if sum(draft.price(q, v) for q, v in solved.items()) <= limit:
-            return solved, costly
+        if len(solved) <= limit or sum(draft.price(q, v) for q, v in solved.items()) <= limit:
+            return solved, costly       # (an upgrade takes one slot at most)
         costly = True
         better = rules.closing(running, moved or {}, package, masks[mark], draft.releases, limit,
                                nodes)

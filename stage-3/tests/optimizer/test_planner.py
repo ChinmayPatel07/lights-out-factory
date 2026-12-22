@@ -324,6 +324,31 @@ def test_a_cohort_bundle_is_bought_once_for_everyone_even_when_singles_could_use
     assert slots_of(plan) <= 4
 
 
+def test_a_bundle_bought_with_the_last_slots_is_taken_by_every_deployment_that_runs_it():
+    """The verifier's case: three slots buy a bundle of three shared releases, and six
+    deployments run the same old versions. The other five upgrades of each release cost no slot,
+    so all six take the bundle (the starting policy adds them too)."""
+    wren = "wren"
+    lib, api, worker = (wren, "lib"), (wren, "api"), (wren, "worker")
+    packages = {lib: tuple(V(n) for n in (1, 2, 3, 4)), api: (V(1), V(2)),
+                worker: (V(1), V(2), V(3))}
+    requirements = {
+        lib: {},
+        api: {V(1): (Requirement(lib, Range(None, V(2))),),
+              V(2): (Requirement(lib, Range(V(3), None)),)},
+        worker: {V(1): (Requirement(lib, Range(None, V(2))),),
+                 V(2): (Requirement(lib, Range(V(3), V(4))),),
+                 V(3): (Requirement(lib, Range(V(5), None)),)}}
+    advisories = {"BUNDLE": Advisory("BUNDLE", lib, (Range(None, V(2)),), 90, 900, 0, 1)}
+    deployments = {f"c{n}": (3, {lib: V(1), api: V(1), worker: V(1)}) for n in range(6)}
+    for slots in (3, 4):
+        inp = _state(packages, requirements, advisories, deployments, slots=slots)
+        plan = planner.plan(inp)
+        assert {u.deployment_id for u in plan} == set(deployments), (slots, plan)
+        assert len(plan) == 18 and slots_of(plan) == 3, (slots, plan)
+        check(inp, plan)
+
+
 def test_a_tie_between_deployments_goes_by_their_ids_not_by_the_order_of_the_input():
     """Found by fuzzing: d1 and d2 could each take the same set of upgrades with the slots left,
     and which one did depended on the order the deployments were listed in."""
