@@ -21,9 +21,20 @@ older version of the package: it costs no slot, and a later advisory is less lik
 Requirements (stage 3): a release a pair may move to is one that rule 3 allows with nothing else
 moving (`requires.Rules.allowed`): the newest such release of each stretch that the same
 advisories cover. Upgrades the greedy picks for one deployment may still conflict with each
-other; the later ones are dropped. Rule 4 is then met exactly: while slots are free, every pair
-that some set of upgrades of its deployment (which rule 3 lets join the plan) would close gets
-the cheapest such set, found by `requires.Rules.closing` within a budget of search nodes.
+other; the later ones are dropped.
+
+Sets (stage 3): the best release of a pair is often one that no upgrade allowed alone reaches,
+because what requires the package, or what it requires, must move with it. Such a pair is closed
+by a set of upgrades of its deployment (`_cheapest`: the fewest, found by `requires.Rules.closing`
+and kept for every deployment that runs the same versions of what is tied to the package). In a
+shared ecosystem the set's releases are bought once for every deployment that takes the same
+set, a bundle. When the picks above use every slot, sets are weighed against them: each set
+whose worth exceeds that of the last picks it would displace is bought first (`_sets`), and the
+picks are made again with what is left.
+
+Rule 4 is met exactly: while slots are free, every pair that some set of upgrades of its
+deployment (which rule 3 lets join the plan) would close gets such a set, found by
+`requires.Rules.closing` within a budget of search nodes (`_fill`).
 
 docs/OPTIMIZATION.md records what each rule is worth.
 
@@ -38,7 +49,7 @@ or when the day is like the same weekday a week before (who may be upgraded goes
 import gc
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
-from heapq import heapify, heappop, heapreplace, merge
+from heapq import heapify, heappop, heappush, heapreplace, merge
 from operator import mul
 
 from .model import (Advisory, Deployment, Exposure, Package, PlanInput, Upgrade, shares_slots)
@@ -53,10 +64,18 @@ CLEARS_ALL = 2      # rank factor of an upgrade that leaves the pair with no exp
 NEVER = 1 << 62     # a day that does not come
 NODES = 30000       # search nodes one plan may spend on sets of upgrades (rule 4)
 NO_LIMIT = 1 << 30  # slots, for a search that does not look at them
+SCALE = 720720      # value per slot of a set is value * SCALE // slots
+BLOCKED = 8         # a deployment's pairs that only a set can close, looked at each plan
+LOOKS = 48          # plain pairs whose sets one plan looks for, beyond the picks
+MEMBERS = 400       # deployments' sets of one shared package it looks for
+SET_NODES = 6000    # search nodes they may spend
+MOVES = 4           # most upgrades in a set looked at
 
 Exposed = tuple[tuple[str, int], ...]       # a pair's open (advisory id, fix-by day), sorted
 
-STATS = {"searches": 0, "short": 0}     # for benchmarks: searches begun, plans that ran out
+STATS = {"searches": 0, "short": 0, "binding": 0, "sets": 0, "bought": 0, "bundled": 0}
+# for benchmarks: searches begun, plans that ran out, plans whose picks used every slot, those
+# among them that bought sets, the sets bought, and those that serve more than one deployment
 
 
 class Scores:
@@ -219,7 +238,7 @@ class Pair:
     `picks` lists, for each mark's stretch with such a release, the newest one (None when every
     mark is itself allowed, so the scores are the shared ones): `release` is the best of them."""
     __slots__ = ("exposed", "running", "criticality", "near", "epoch", "catalog", "first",
-                 "scores", "allowed", "picks", "best", "release", "vectors", "free")
+                 "scores", "allowed", "picks", "best", "release", "vectors", "free", "blocked")
 
     def __init__(self, exposed: Exposed, running: VersionKey, criticality: int, near: tuple):
         self.exposed, self.running, self.criticality = exposed, running, criticality
@@ -233,6 +252,7 @@ class Pair:
         self.best, self.release = 0, -1
         self.vectors: dict[int, dict[int, int]] = {}
         self.free = True            # every mark is allowed
+        self.blocked: tuple[int, int] | None = None     # (mark, score) a set could reach
 
     def evaluate(self, catalog: Catalog, day: int, rules: Rules, package: Package,
                  packages: Mapping[Package, VersionKey]) -> bool:
@@ -251,6 +271,7 @@ class Pair:
         self.scores, self.vectors = scores, {}
         if self.free:
             self.picks = None
+            self.blocked = None
             self.best, self.release = scores.best, (scores.releases[scores.mark] if scores.best
                                                     else -1)
             return True
@@ -264,6 +285,14 @@ class Pair:
                 if scores.unit[mark] >= best and scores.unit[mark]:
                     best, release = scores.unit[mark], at
         self.picks, self.best, self.release = picks, best, release
+        # The most valuable mark that closes something and that no release allowed alone reaches.
+        blocked = None
+        for mark in scores.closing()[1]:
+            unit = scores.unit[mark]
+            if unit > best and not self.allowed & masks[mark] and (
+                    blocked is None or (unit, mark) > (blocked[1], blocked[0])):
+                blocked = mark, unit
+        self.blocked = blocked
         return True
 
     def vector(self, factor: int) -> dict[int, int]:
@@ -280,7 +309,7 @@ class Fleet:
     """One deployment's pairs, ranked."""
     __slots__ = ("deployment", "exposures", "criticality", "factor", "pairs", "catalogs",
                  "since", "until", "stamp", "plain", "shared", "closable", "weighted", "ranking",
-                 "sets", "sets_stamp", "rows", "comps")
+                 "sets", "sets_stamp", "rows", "comps", "blocked")
 
     def __init__(self, deployment: Deployment, exposures: Sequence[Exposure],
                  advisories: Mapping[str, Advisory], before: "Fleet | None", rules: Rules):
@@ -316,6 +345,7 @@ class Fleet:
         self.sets_stamp = -1        # the rules' stamp the sets were found under
         self.comps: dict[Package, frozenset[Package]] = {}  # package -> those tied to it here
         self.rows: tuple | None = None      # (ranking, rows of the fill)
+        self.blocked: list[tuple[Package, Pair]] = []   # pairs only a set can close best
 
     def fill_rows(self, deployment_id: str) -> list[tuple]:
         """The pairs a set of upgrades might close, as ((-gain, deployment, package), pair), the
@@ -377,6 +407,10 @@ class Fleet:
                 else:
                     self.plain.append((-self.criticality * pair.best, package, pair.release))
             self.plain.sort()
+            blocked = [(-pair.blocked[1], package, pair) for (package, pair), catalog
+                       in zip(self.pairs.items(), found) if catalog is not None and pair.blocked]
+            blocked.sort(key=lambda row: row[:2])
+            self.blocked = [(package, pair) for _, package, pair in blocked[:BLOCKED]]
 
     def on(self, weekday: int) -> list[tuple[Package, dict[int, int]]]:
         """The shared pairs' scores as they rank on this weekday."""
@@ -396,6 +430,7 @@ class Memo:
         self.catalogs: dict[Package, Catalog] = {}
         self.fleet: dict[str, Fleet] = {}
         self.rules = Rules()
+        self.cheap: dict[tuple, tuple[int, dict | None, int]] = {}  # see `_cheapest`
         self.stamp = 0      # grows whenever a package is read afresh or drops out
         self.upgrades: dict[tuple[str, Package], Upgrade] = {}     # the latest of each pair
         self.groups: dict[tuple[Package, VersionKey], dict[str, Upgrade]] = {}   # by deployment
@@ -410,7 +445,7 @@ class Offer:
     """A shared package on the plan's day: the pairs that gain by some release of it, and the
     releases bought so far. Pairs with the same scores are one row."""
     __slots__ = ("rows", "vectors", "members", "counts", "columns", "current", "total", "owner",
-                 "bought", "changes")
+                 "bought", "changes", "pinned")
 
     def __init__(self) -> None:
         self.rows: dict[int, list[str]] = {}    # id of a score dict -> its deployments
@@ -421,8 +456,9 @@ class Offer:
         self.current: list[int] = []            # per row, its score at the release it takes
         self.total = 0                          # of all pairs
         self.owner: list[int] = []              # per row, the release it takes; -1 none
-        self.bought: list[int] = []             # releases, each taken by some row
+        self.bought: list[int] = []             # releases, each taken by some row, or pinned
         self.changes = 0
+        self.pinned: frozenset[int] = frozenset()   # releases a set has paid for already
 
     def open(self) -> None:
         releases = sorted({release for vector in self.vectors for release in vector})
@@ -431,26 +467,35 @@ class Offer:
         self.counts = [len(members) for members in self.members]
         self.current = [0] * len(self.vectors)
         self.owner = [-1] * len(self.vectors)
+        self.bought = sorted(self.pinned)
+        for release in self.bought:
+            if release in self.columns:
+                self.assign(release)
 
     def worth(self, release: int) -> int:
         """What buying this release would add."""
         return sum(map(mul, map(max, self.columns[release], self.current), self.counts)) \
             - self.total
 
-    def buy(self, release: int) -> int:
-        """Buy a release; each pair takes it if it beats the one it had (the newer of equals).
-        Returns the change in slots: a release that no pair takes any more costs nothing."""
+    def assign(self, release: int) -> None:
+        """Each pair takes this release if it beats the one it had (the newer of equals)."""
         column = self.columns[release]
         self.owner = [release if new > old or (new == old and new and release > had) else had
                       for new, old, had in zip(column, self.current, self.owner)]
         self.current = list(map(max, self.current, column))
         self.total = sum(map(mul, self.current, self.counts))
         self.changes += 1
+
+    def buy(self, release: int) -> int:
+        """Buy a release. Returns the change in slots: a release that no pair takes any more
+        costs nothing, and one a set has paid for costs nothing."""
+        self.assign(release)
         before = len(self.bought)
-        self.bought.append(release)
+        if release not in self.bought:
+            self.bought.append(release)
         if before:
             taken = set(self.owner)
-            self.bought = [m for m in self.bought if m in taken]
+            self.bought = [m for m in self.bought if m in taken or m in self.pinned]
         return len(self.bought) - before
 
     def takers(self) -> dict[int, list[str]]:
@@ -596,10 +641,70 @@ def _draft(inp: PlanInput, memo: Memo, catalogs: dict[Package, Catalog],
            fleets: dict[str, Fleet]) -> list[Upgrade]:
     """Choose the day's upgrades from the fleets that may be upgraded."""
     weekday = inp.day % 7
+    offers, queues = _market(fleets, weekday, {})
+    picks, used, worth = _choose(inp.slots, offers, merge(*queues))
+    draft = Draft(catalogs, memo)
+    pinned: dict[Package, set[int]] = {}
+    if used >= inp.slots and any(fleet.blocked for fleet in fleets.values()):
+        # The slots are all spent on single upgrades: sets of upgrades that are worth more than
+        # the picks they would displace go first.
+        STATS["binding"] += 1
+        found = _sets(inp, memo, fleets, catalogs, worth, used)
+        if found:
+            sets, claimed, pinned, cost = found
+            STATS["sets"] += 1
+            STATS["bought"] += len(sets)
+            STATS["bundled"] += sum(len(c.takers) > 1 for c in sets)
+            offers, queues = _market(fleets, weekday, claimed)
+            for package, releases in pinned.items():
+                if package in offers:
+                    offers[package].pinned = frozenset(releases)
+            picks, used, worth = _choose(inp.slots - cost, offers, merge(*queues))
+            for cand in sets:
+                bundle: dict[tuple[Package, VersionKey], list[str]] = {}
+                for deployment_id, moves, _ in cand.takers:
+                    for package, version in moves.items():
+                        if shares_slots(package):
+                            bundle.setdefault((package, version), []).append(deployment_id)
+                        else:
+                            draft.add(deployment_id, package, version)
+                for (package, version), deployments in sorted(bundle.items()):
+                    draft.add_group(package, version, sorted(deployments))
+    takers = {package: offer.takers() for package, offer in offers.items() if offer.bought}
+    for package in sorted(pinned):      # rows that take what a set paid for ride along
+        for release in sorted(pinned[package]):
+            group = takers.get(package, {}).pop(release, None)
+            if group:
+                group = [d for d in group if (d, package) not in draft.upgrades]
+                if group:
+                    draft.add_group(package, catalogs[package].version(release), group)
+    for package, deployment_id, release in picks:
+        version = catalogs[package].version(release)
+        if deployment_id is not None:
+            if (deployment_id, package) not in draft.upgrades:
+                draft.add(deployment_id, package, version)
+        elif release in takers.get(package, ()):   # a release still taken by some deployment
+            group = [d for d in takers[package].pop(release) if (d, package) not in draft.upgrades]
+            if group:
+                draft.add_group(package, version, group)
+    _settle(inp, memo, draft)
+    _bring_along(inp, memo, draft)
+    if draft.used < inp.slots:
+        _fill(inp, memo, fleets, draft)
+    return list(draft.upgrades.values())
+
+
+def _market(fleets: dict[str, Fleet], weekday: int, claimed: Mapping[str, Mapping]
+            ) -> tuple[dict[Package, Offer], list[Iterator[tuple]]]:
+    """What the day's pairs offer: shared releases by package, and each deployment's plain
+    pairs in order, but for the pairs a set has taken."""
     offers: dict[Package, Offer] = {}
     queues = []
     for deployment_id, fleet in fleets.items():
+        taken = claimed.get(deployment_id)
         for package, vector in fleet.on(weekday):
+            if taken and package in taken:
+                continue
             offer = offers.get(package)
             if offer is None:
                 offer = offers[package] = Offer()
@@ -610,21 +715,221 @@ def _draft(inp: PlanInput, memo: Memo, catalogs: dict[Package, Catalog],
                 offer.members.append(members)
             members.append(deployment_id)
         if fleet.plain:
-            queues.append(_queue(fleet.plain, deployment_id, fleet.factor[weekday]))
-    picks, used = _choose(inp.slots, offers, merge(*queues))
-    draft = Draft(catalogs, memo)
-    takers = {package: offer.takers() for package, offer in offers.items() if offer.bought}
-    for package, deployment_id, release in picks:
-        version = catalogs[package].version(release)
-        if deployment_id is not None:
-            draft.add(deployment_id, package, version)
-        elif release in takers.get(package, ()):   # a release still taken by some deployment
-            draft.add_group(package, version, takers[package].pop(release))
-    _settle(inp, memo, draft)
-    _bring_along(inp, memo, draft)
-    if draft.used < inp.slots:
-        _fill(inp, memo, fleets, draft)
-    return list(draft.upgrades.values())
+            queues.append(_queue(fleet.plain, deployment_id, fleet.factor[weekday], taken))
+    return offers, queues
+
+
+class Cand:
+    """A set of upgrades to buy together: one deployment's, of a plain ecosystem, or the same
+    releases of a shared one for every deployment that can take them (`pins`)."""
+    __slots__ = ("takers", "pins", "cost", "value")
+
+    def __init__(self, takers: list[tuple[str, dict, int]], pins: tuple | None, cost: int):
+        self.takers, self.pins, self.cost = takers, pins, cost
+        self.value = sum(value for _, _, value in takers)
+
+
+def _floor(worth: list[tuple[int, int]], end: int) -> int:
+    """What the last pick that takes a slot is worth."""
+    while end:
+        end -= 1
+        if worth[end][1]:
+            return worth[end][0]
+    return 0
+
+
+def _displace(worth: list[tuple[int, int]], end: int, free: int, cost: int
+              ) -> tuple[int, int, int] | None:
+    """What the picks lose, and where they now end, if `cost` slots go to a set; the slots then
+    free. None if they cannot make room."""
+    if cost <= free:
+        return 0, end, free - cost
+    need, lost = cost - free, 0
+    while need > 0:
+        if not end:
+            return None
+        end -= 1
+        value, took = worth[end]
+        if took:
+            lost += value
+            need -= took
+    return lost, end, -need
+
+
+def _sets(inp: PlanInput, memo: Memo, fleets: dict[str, Fleet], catalogs: dict[Package, Catalog],
+          worth: list[tuple[int, int]], used: int):
+    """Sets of upgrades that the picks (one upgrade or release at a time) cannot reach, each
+    worth more than the picks it displaces: (sets, what they move by deployment, the releases of
+    shared packages they pay for, the slots they take), or None. A pair that no release allowed
+    alone reaches is closed by moving others of the deployment too; a shared release, once
+    bought, serves every deployment that moves to it, so those are bought for all of them."""
+    rules, day, weekday = memo.rules, inp.day, inp.day % 7
+    end, free = len(worth), inp.slots - used
+    heap: list = []
+    order = 0
+    groups: dict[tuple[Package, int], list] = {}
+    for deployment_id, fleet in fleets.items():
+        weight = fleet.criticality * fleet.factor[weekday]
+        for package, pair in fleet.blocked:
+            mark, unit = pair.blocked
+            if pair.catalog.shared:
+                groups.setdefault((package, mark), []).append(
+                    (deployment_id, fleet, pair, weight * unit))
+            else:       # needs at least one more upgrade, so at best half a pick's worth a slot
+                heap.append((-(weight * unit * SCALE // 2), order, 1,
+                             (deployment_id, fleet, package, pair, weight)))
+                order += 1
+    for found, members in sorted(groups.items()):
+        heap.append((-(sum(member[3] for member in members) * SCALE), order, 2, (found, members)))
+        order += 1
+    heapify(heap)
+    nodes = [SET_NODES]
+    claimed: dict[str, dict[Package, VersionKey]] = {}
+    pinned: dict[Package, set[int]] = {}
+    accepted: list[Cand] = []
+    spent = 0
+    looked = [0, 0]
+    while heap:
+        floor = 0 if free else _floor(worth, end)
+        negative, _, kind, item = heappop(heap)
+        key = -negative
+        if key <= floor * SCALE:
+            break
+        if kind:
+            if nodes[0] < 0 or (kind == 1 and looked[0] >= LOOKS):
+                continue
+            for cand in _resolve(memo, catalogs, day, nodes, kind, item, looked):
+                price = cand.cost if cand.pins is None else _price(cand, pinned)
+                heappush(heap, (-_key(cand.value, price), order, 0, cand))
+                order += 1
+            continue
+        cand = item
+        takers = []
+        for deployment_id, moves, value in cand.takers:
+            have = claimed.get(deployment_id)
+            if have and (any(q in have for q in moves) or rules.violates(
+                    fleets[deployment_id].deployment.packages, {**have, **moves})):
+                continue
+            takers.append((deployment_id, moves, value))
+        if not takers:
+            continue
+        if len(takers) != len(cand.takers):
+            cand = Cand(takers, cand.pins, cand.cost)
+        price = cand.cost if cand.pins is None else _price(cand, pinned)
+        if _key(cand.value, price) < key:       # worth less than it was priced at: price it again
+            heappush(heap, (-_key(cand.value, price), order, 0, cand))
+            order += 1
+            continue
+        room = _displace(worth, end, free, price)
+        if room is None or cand.value <= room[0]:
+            continue
+        _, end, free = room
+        spent += price
+        accepted.append(cand)
+        for deployment_id, moves, _ in cand.takers:
+            claimed.setdefault(deployment_id, {}).update(moves)
+        for package, release in cand.pins or ():
+            pinned.setdefault(package, set()).add(release)
+    if not accepted:
+        return None
+    return accepted, claimed, pinned, spent
+
+
+def _key(value: int, price: int) -> int:
+    """Worth a slot, scaled; a set that takes none goes first."""
+    return value * SCALE // price if price else value * SCALE * 1024
+
+
+def _price(cand: Cand, pinned: Mapping[Package, set[int]]) -> int:
+    """The slots a set of shared releases takes, those a set bought already being free."""
+    return sum(1 for package, release in cand.pins if release not in pinned.get(package, ()))
+
+
+def _resolve(memo: Memo, catalogs: dict[Package, Catalog], day: int, nodes: list[int], kind: int,
+             item: tuple, looked: list[int]) -> list[Cand]:
+    """The sets a pair that is closed only by one stands for: for a plain pair, its own; for a
+    shared package's mark, those of every deployment, grouped by the releases they move to."""
+    rules = memo.rules
+    if kind == 1:
+        looked[0] += 1
+        deployment_id, fleet, package, pair, weight = item
+        moves = _cheapest(memo, fleet.deployment.packages, package,
+                          pair.catalog.stretches()[pair.blocked[0]], nodes)
+        if moves is None:
+            return []
+        value = _worth(rules, catalogs, fleet, moves, day, weight)
+        return [Cand([(deployment_id, moves, value)], None, len(moves))] if value > 0 else []
+    (package, mark), members = item
+    found: dict[tuple, list] = {}
+    for deployment_id, fleet, pair, _ in members:
+        if looked[1] >= MEMBERS:
+            break
+        looked[1] += 1
+        moves = _cheapest(memo, fleet.deployment.packages, package,
+                          pair.catalog.stretches()[mark], nodes)
+        if moves is None:
+            if nodes[0] < 0:
+                break
+            continue
+        weight = fleet.criticality * fleet.factor[day % 7]
+        value = _worth(rules, catalogs, fleet, moves, day, weight)
+        if value > 0:
+            found.setdefault(tuple(sorted(moves.items())), []).append((deployment_id, moves, value))
+    cands = []
+    for moves, takers in sorted(found.items()):
+        pins = tuple((q, rules.info(q).index[v]) for q, v in moves)
+        cands.append(Cand(takers, pins, len(pins)))
+    return cands
+
+
+def _worth(rules: Rules, catalogs: dict[Package, Catalog], fleet: Fleet,
+           moves: Mapping[Package, VersionKey], day: int, weight: int) -> int:
+    """What a deployment gains by `moves`, as its single upgrades are valued: the weight of
+    what each closes less what it opens."""
+    total = 0
+    running = fleet.deployment.packages
+    for package, version in moves.items():
+        catalog = catalogs.get(package)
+        if catalog is None:
+            continue
+        mark = catalog.stretch_of(rules.info(package).index[version])
+        pair = fleet.pairs.get(package)
+        if pair is not None and pair.catalog is catalog and pair.scores is not None:
+            scores = pair.scores
+        else:
+            scores = catalog.scores((), catalog.first(running[package]), day)
+        gain = scores.unit[mark]
+        total += gain if gain else min(0, scores.raw[mark])
+    return weight * total
+
+
+def _cheapest(memo: Memo, running: Mapping, package: Package, mask: int,
+              nodes: list[int]) -> dict[Package, VersionKey] | None:
+    """The fewest upgrades (at most MOVES) that rule 3 allows and that move `package` to a
+    release in `mask`, with nothing of the deployment moving yet: kept for every deployment that
+    runs the same versions of what is tied to the package, until the releases or requirements of
+    any of them change. A kept search takes the nodes it took the first time, so a plan is the
+    same with or without what was kept."""
+    rules = memo.rules
+    near = rules.component(running, package)
+    state = tuple((q, running[q]) for q in sorted(near))
+    stamp = max(rules.epoch.get(q, 0) for q in near)
+    key = package, mask, state
+    found = memo.cheap.get(key)
+    if found is not None and found[0] == stamp:
+        nodes[0] -= found[2]
+        return found[1] if nodes[0] >= 0 else None
+    before, solution = nodes[0], None
+    for limit in range(2, MOVES + 1):
+        solution = rules.closing(running, {}, package, mask, {}, limit, nodes)
+        if solution is not None or nodes[0] < 0:
+            break
+    if nodes[0] < 0:
+        return None
+    if len(memo.cheap) > 8192:
+        memo.cheap.clear()
+    memo.cheap[key] = (stamp, solution, before - nodes[0])
+    return solution
 
 
 def _catalogs(inp: PlanInput, memo: Memo) -> dict[Package, Catalog]:
@@ -649,17 +954,20 @@ def _catalogs(inp: PlanInput, memo: Memo) -> dict[Package, Catalog]:
     return catalogs
 
 
-def _queue(ranked: list, deployment_id: str, factor: int) -> Iterator[tuple]:
-    """A deployment's plain pairs in plan order, comparable with every other deployment's."""
+def _queue(ranked: list, deployment_id: str, factor: int,
+           taken: Mapping | None = None) -> Iterator[tuple]:
+    """A deployment's plain pairs in plan order, comparable with every other deployment's, but
+    for those a set has taken."""
     for score, package, release in ranked:
-        yield score * factor, deployment_id, package, release
+        if not taken or package not in taken:
+            yield score * factor, deployment_id, package, release
 
 
 def _choose(slots: int, offers: dict[Package, Offer],
-            plain: Iterator[tuple]) -> tuple[list[tuple], int]:
+            plain: Iterator[tuple]) -> tuple[list[tuple], int, list[tuple[int, int]]]:
     """Buy the most valuable thing next, a release of a shared package or one plain pair, until
     the slots are spent or nothing gains. Returns the picks, (package, deployment id or None for
-    a shared release, release), and the slots they take."""
+    a shared release, release), the slots they take, and each pick's (worth, slots)."""
     heap = []
     for package, offer in offers.items():
         offer.open()
@@ -669,6 +977,7 @@ def _choose(slots: int, offers: dict[Package, Offer],
                 heap.append((-total, package, -release, 0))
     heapify(heap)
     picks: list[tuple] = []
+    tally: list[tuple[int, int]] = []
     used = 0
     head = next(plain, None)
     while used < slots:
@@ -684,16 +993,19 @@ def _choose(slots: int, offers: dict[Package, Offer],
                 continue
             if head is None or value <= head[0]:
                 heappop(heap)
-                used += offer.buy(release)
+                cost = offer.buy(release)
+                used += cost
                 picks.append((package, None, release))
+                tally.append((-value, cost))
                 continue
         if head is None:
             break
-        _, deployment_id, package, release = head
+        value, deployment_id, package, release = head
         picks.append((package, deployment_id, release))
+        tally.append((-value, 1))
         used += 1
         head = next(plain, None)
-    return picks, used
+    return picks, used, tally
 
 
 def _settle(inp: PlanInput, memo: Memo, draft: Draft) -> None:

@@ -21,6 +21,8 @@ import); then with the memo of the plans before: the same day again, each of the
 and each of 30 plans made after one more advisory has been flagged as exploited.
 """
 
+import importlib
+import os
 import random
 import sys
 import time
@@ -31,10 +33,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sim  # noqa: E402  (first: puts the service package on the path)
 import baseline  # noqa: E402
-from exposure import planner  # noqa: E402
 from exposure.model import (Advisory, Deployment, Exposure, PlanInput, Range,  # noqa: E402
                             Requirement)
 from exposure.versions import key  # noqa: E402
+
+planner = importlib.import_module(os.environ.get("PLANNER", "exposure.planner"))
 
 DEPLOYMENTS, PACKAGES, PER_DEPLOYMENT, RELEASES, ADVISORIES = 300, 100, 30, 30, 600
 SLOTS = 1000

@@ -2,6 +2,7 @@
 
     nice python bench/run.py [--profile standard shared staggered] [--size default|largest]
                              [--seeds 1 2 3 4 5 6 7 8] [--jobs 4] [--cache FILE]
+                             [--planner exposure.planner]
 
 Loss is spec §11's (lower is better). "gap" is the share of the baseline's loss removed:
 (baseline - planner) / baseline. "slots" is the share of the quarter's slots each plan used.
@@ -10,6 +11,7 @@ results (by profile, size and seed) between runs.
 """
 
 import argparse
+import importlib
 import json
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -19,19 +21,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sim  # noqa: E402  (first: puts the service package on the path)
 import baseline  # noqa: E402
-from exposure import planner  # noqa: E402
 
 
-def warm():
+def warm(name):
     """The planner as the service runs it: one Memo for the whole quarter."""
+    planner = importlib.import_module(name)
     memo = planner.Memo()
     return lambda inp: planner.plan(inp, memo)
 
 
 def one(job):
-    profile, seed, size, which = job
+    profile, seed, size, which, name = job
     base = sim.play(baseline.plan, seed, size, profile) if "baseline" in which else None
-    ours = sim.play(warm(), seed, size, profile) if "planner" in which else None
+    ours = sim.play(warm(name), seed, size, profile) if "planner" in which else None
     return profile, seed, base, ours
 
 
@@ -43,6 +45,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--cache", type=Path, help="keep the baseline's results in this file")
     parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--planner", default="exposure.planner", help="module with plan and Memo")
     args = parser.parse_args()
     cache = json.loads(args.cache.read_text()) if args.cache and args.cache.exists() else {}
     jobs, rows = [], {}
@@ -53,7 +56,7 @@ def main():
                 ("baseline",) if args.baseline_only else ("baseline", "planner"))
             if found and args.baseline_only:
                 continue
-            jobs.append((profile, seed, args.size, which))
+            jobs.append((profile, seed, args.size, which, args.planner))
     with ProcessPoolExecutor(args.jobs) as pool:
         for profile, seed, base, ours in pool.map(one, jobs):
             if base is not None:
